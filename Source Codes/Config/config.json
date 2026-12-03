@@ -1,12 +1,25 @@
 {
   "active_section": "Hash Character Mods Updater",
+  "section_labels": {
+    "Hash Character Mods Updater": "Hash Character Mods Updater",
+    "Buffer Stride Updater": "Buffer/Stride Updater",
+    "Jane Doe Remapper": "Jane Doe Remapper",
+    "Dialyn Remapper": "Dialyn Remapper"
+  },
   "mod_paths": {
     "Hash Character Mods Updater": {
       "frame_hash_updater_path": "Drive:\\...\\ZZMI\\Mods",
       "ini_backup_folder": "",
+      "ini_checkbox_status": false
+    },
+    "Buffer Stride Updater": {
+      "frame_buffer_stride_updater_path": "Drive:\\...\\ZZMI\\Mods",
+      "ini_backup_folder": "",
       "ini_checkbox_status": false,
       "buf_backup_folder": "",
-      "buf_checkbox_status": false
+      "buf_checkbox_status": false,
+      "fix_stride": true,
+      "fix_buffer": true
     },
     "Jane Doe Remapper": {
       "frame_janedoe_remapper_path": "Drive:\\...\\ZZMI\\Mods\\(Your_JaneDoe_Folder_Mod)",
@@ -18,7 +31,7 @@
       "buf_backup_folder": "",
       "buf_checkbox_status": false
     },
-    "Rolling Back": {},
-    "Guides": {}
+    "Guides": {},
+    "Rolling Back": {}
   }
 }
