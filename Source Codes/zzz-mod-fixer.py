@@ -18,6 +18,8 @@ import struct
 import hashlib
 import argparse
 import traceback
+import io
+import contextlib
 import functools
 
 from dataclasses import dataclass, field
@@ -26,6 +28,7 @@ from pathlib import Path
 # Extra precaution to not 'fix' 
 # the same buffer multiple times
 global_modified_buffers: dict[str, list[str]] = {}
+
 
 
 # MARK: Buffer state guard
@@ -98,7 +101,7 @@ def flush_fixer_state(folder):
             json.dumps(_global_fixer_state[key], indent=1, sort_keys=True) + '\n',
             encoding='utf-8')
     except Exception as e:
-        print('\t\u26a0  Could not write {}: {}'.format(FIXER_STATE_NAME, e))
+        print('\t\u26a0  Could not save the progress record: {}'.format(e))
 
 
 def read_stride_marker(section_text) -> int | None:
@@ -121,7 +124,125 @@ def blend_fix_id(old_indices, new_indices) -> str:
     return hashlib.sha1(seed).hexdigest()[:12]
 
 
-def buffer_state(declared_stride, buffer_size, marker_stride, recorded_result):
+# MARK: Agenda 4 - the `; hash` trail
+# `update_hash` writes `hash = <new>` and leaves `; hash = <old>` right below it, so the trail is
+# already on disk in every mod the tool has touched. It is the only place an old block can still
+# be found once its hash is gone - which is what the buffer flow needs (Agenda 4 step 0).
+SECTION_BLOCK_RE = re.compile(
+    r'^[ \t]*\[(?:Texture|Shader)Override[^\]]*\][^\n]*\n(.*?)(?=^[ \t]*\[|\Z)',
+    flags=re.IGNORECASE | re.MULTILINE | re.DOTALL)
+ACTIVE_HASH_LINE_RE = re.compile(r'^[ \t]*hash[ \t]*=[ \t]*([0-9a-fA-F]+)[ \t]*$',
+                                 flags=re.MULTILINE)
+TRAIL_HASH_LINE_RE = re.compile(r'^[ \t]*;[ \t]*hash[ \t]*=[ \t]*([0-9a-fA-F]+)[ \t]*$',
+                                flags=re.MULTILINE)
+# Agenda 4 sorts the commands in three groups: the ones that own `.buf` bytes, the ones that
+# only report, and the rest (hash/section work). The trail pass runs ONLY the first group: a
+# trail reaches historical blocks, and those must never add sections or move hashes again.
+#
+# The buffer group is split into the two fixes the GUI offers: the stride conversions
+# (`zzz_12`/`zzz_13`, which write the stride line and the bytes that go with it) and the blend
+# index remap (pure `.buf` work plus its marker). A buffer run may enable either part; the
+# default keeps both, so every existing caller behaves exactly as before.
+STRIDE_COMMAND_NAMES = frozenset({'zzz_13_remap_texcoord', 'zzz_12_shrink_texcoord_color'})
+BLEND_COMMAND_NAMES = frozenset({'update_buffer_blend_indices'})
+BUFFER_COMMAND_NAMES = STRIDE_COMMAND_NAMES | BLEND_COMMAND_NAMES
+BUFFER_PART_NAMES = ('stride', 'buffers')
+DEFAULT_BUFFER_PARTS = frozenset(BUFFER_PART_NAMES)
+NEUTRAL_COMMAND_NAMES = frozenset({'log', 'skip_unfixable_update'})
+# Stop for the forward walk: a module table is a chain of a handful of hops, and a cycle must
+# never hang the tool.
+MAX_CHAIN_HOPS = 32
+# A guard that refused to write always prints `[X] WARNING`; those lines must survive the trail
+# pass even when its block wrote nothing, so a mod that needs a look never goes silent.
+WARNING_LINE_RE = re.compile(r'WARNING|\u26a0')
+
+
+def normalize_buffer_parts(parts):
+    """`parts` as a frozenset of `'stride'`/`'buffers'`; `None` means the default (both)."""
+    if parts is None:
+        return DEFAULT_BUFFER_PARTS
+    if isinstance(parts, str):
+        parts = (parts,)
+    return frozenset(part for part in parts if part in BUFFER_PART_NAMES)
+
+
+def buffer_command_names(parts=DEFAULT_BUFFER_PARTS):
+    """The buffer command names enabled by a selection of `'stride'`/`'buffers'`."""
+    names = set()
+    if 'stride' in parts:
+        names |= STRIDE_COMMAND_NAMES
+    if 'buffers' in parts:
+        names |= BLEND_COMMAND_NAMES
+    return frozenset(names)
+
+
+def command_allowed(class_, mode, buffer_parts=DEFAULT_BUFFER_PARTS) -> bool:
+    """Whether a command may run in `mode` (`all`, `hash`, or `buffer`).
+
+    `buffer_parts` only matters in buffer mode: it selects which buffer fixes run.
+    """
+    if mode == 'all':
+        return True
+    name = getattr(class_, '__name__', '')
+    if name in NEUTRAL_COMMAND_NAMES:
+        return True
+    if name in BUFFER_COMMAND_NAMES:
+        return mode == 'buffer' and name in buffer_command_names(buffer_parts)
+    return mode != 'buffer'
+
+
+def trail_hash_pairs(content):
+    r"""`[(trail_hash, active_hash)]` for every section with `; hash = <old>`, without duplicates."""
+    pairs = []
+    for block in SECTION_BLOCK_RE.finditer(content):
+        body = block.group(1)
+        active = ACTIVE_HASH_LINE_RE.search(body)
+        trail = TRAIL_HASH_LINE_RE.search(body)
+        if not active or not trail:
+            continue
+        trail_hash, active_hash = trail.group(1).lower(), active.group(1).lower()
+        if trail_hash != active_hash:
+            pairs.append((trail_hash, active_hash))
+    return list(dict.fromkeys(pairs))
+
+
+def forward_hashes(commands):
+    r"""Hashes `update_hash` moves a block to - read from the command table, never by running it."""
+    targets = []
+    for command in commands:
+        if getattr(command[0], '__name__', '') != 'update_hash':
+            continue
+        args = command[1] if len(command) > 1 else ()
+        target = args.get('new_hash') if isinstance(args, dict) else (args[0] if args else None)
+        if isinstance(target, str):
+            targets.append(target.lower())
+    return targets
+
+
+def legacy_colour_layout(buffer, stride):
+    r"""True when every `stride`-byte vertex starts with 4 colour floats in [0, 1].
+
+    Tie-breaker only: a buffer size can fit BOTH the declared legacy stride and the converted
+    one (for example 3,712 vertices at 20 bytes = 74,240 bytes, which is 2,320 vertices at 32
+    bytes), so size alone cannot separate the layouts.  A converted buffer read at the legacy
+    stride misaligns: on the real Anby hair buffer 1,642 of 2,320 misread vertices have colour
+    floats outside [0, 1] or NaN, while a genuine legacy buffer passes by construction because
+    `zzz_12` packs those exact 4 floats (`<4f`) into 4 bytes.
+
+    Only consulted when the caller actually has the bytes; without them the size-only rule
+    below stays in charge.
+    """
+    if not buffer or stride < 16 or len(buffer) % stride:
+        return False
+    for offset in range(0, len(buffer), stride):
+        for value in struct.unpack_from('<4f', buffer, offset):
+            if value != value or value < 0.0 or value > 1.0:
+                return False
+    return True
+
+
+def buffer_state(declared_stride, buffer_size, marker_stride, recorded_result,
+                 expected_stride=None, buffer=None):
     r"""Decide what to do with a buffer whose stride shrinks by 12 bytes (`zzz_12`).
 
     Returns `(verdict, new_stride)`.  The decision is based on FILE STATE only
@@ -131,14 +252,54 @@ def buffer_state(declared_stride, buffer_size, marker_stride, recorded_result):
       `fresh`     the buffer is already converted; at most a stale `stride` line needs fixing
       `legacy`    still the legacy layout with the declared stride - safe to shrink
       `uncertain` cannot tell (the declaration does not fit the buffer) - touch nothing
+
+    `expected_stride` is the stride the converted layout must have, supplied by a block that
+    also serves mods from a newer era.  It replaces the `declared - 12` guess, so a buffer that
+    is already correct is skipped instead of being shrunk a second time; without it the old
+    behaviour is unchanged.  Only `declared == expected + 12` is treated as legacy, and only
+    when the buffer holds a whole number of those vertices - otherwise nothing is written.
+
+    When the size fits both layouts (divisible by the declared stride AND by the converted
+    one) the tie is decided by `legacy_colour_layout`: a genuine legacy buffer starts every
+    vertex with 4 colour floats, a converted buffer that is read as legacy does not.  Without
+    that tie-breaker a converted buffer whose vertex count is a multiple of 8 (20-byte layout)
+    would look like a whole number of 32-byte vertices and be shrunk a second time.  With no
+    bytes supplied (or no tie) nothing changes for existing callers.
     """
-    new_stride = declared_stride - 12
+    def fits_both_layouts():
+        return (new_stride and 0 < new_stride != declared_stride
+                and declared_stride > 0
+                and buffer_size % declared_stride == 0
+                and buffer_size % new_stride == 0)
+    new_stride = expected_stride if expected_stride else declared_stride - 12
     if recorded_result:
-        return 'fresh', recorded_result.get('stride') or new_stride
+        recorded_stride = recorded_result.get('stride')
+        if expected_stride and recorded_stride and recorded_stride != expected_stride:
+            # The ledger proves the bytes on disk are in another layout: a chained block
+            # earlier in this run already shrank them with `declared - 12` (for example a
+            # 44-byte declaration became 32).  Rewriting this section's stride to
+            # `expected_stride` would describe 32-byte vertices as 20 without repacking, so
+            # leave both the line and the bytes alone.
+            return 'uncertain', expected_stride
+        return 'fresh', (expected_stride or recorded_stride or new_stride)
+    if expected_stride:
+        if declared_stride == expected_stride:
+            return 'fresh', new_stride
+        if declared_stride == expected_stride + 12:
+            if buffer_size % declared_stride != 0:
+                return 'uncertain', new_stride
+            if fits_both_layouts() and buffer is not None \
+                    and not legacy_colour_layout(buffer, declared_stride):
+                return 'uncertain', new_stride
+            return 'legacy', new_stride
+        return 'uncertain', new_stride
     if marker_stride is not None and new_stride > 0 \
             and buffer_size % new_stride == 0 and buffer_size % declared_stride != 0:
         return 'fresh', new_stride
     if declared_stride > 0 and buffer_size % declared_stride == 0:
+        if fits_both_layouts() and buffer is not None \
+                and not legacy_colour_layout(buffer, declared_stride):
+            return 'uncertain', new_stride
         return 'legacy', new_stride
     return 'uncertain', new_stride
 
@@ -150,12 +311,15 @@ def main():
     )
 
     parser.add_argument('ini_filepath', nargs='?', default=None, type=str)
+    parser.add_argument('--mode', choices=('all', 'hash', 'buffer'), default='all',
+                        help='all (default) runs both flows; hash never writes .buf bytes or a '
+                             'stride line; buffer never writes a hash line or adds a section')
     args = parser.parse_args()
 
     if args.ini_filepath:
         if args.ini_filepath.endswith('.ini'):
             print('Passed .ini file:', args.ini_filepath)
-            upgrade_ini(args.ini_filepath)
+            upgrade_ini(args.ini_filepath, mode=args.mode)
         else:
             raise Exception('Passed file is not an Ini')
 
@@ -164,13 +328,13 @@ def main():
         # Nuitka: "Onefile: Finding files" in https://nuitka.net/doc/user-manual.pdf 
         # I'm not using Nuitka anymore but this distinction (probably) also applies for pyinstaller
         print('CWD: {}'.format(os.path.abspath('.')))
-        process_folder('.')
+        process_folder('.', mode=args.mode)
 
     print('Done!')
 
 
 # SHAMELESSLY (mostly) ripped from genshin fix script
-def process_folder(folder_path):
+def process_folder(folder_path, mode='all', buffer_parts=None):
     for filename in os.listdir(folder_path):
         if filename.upper().startswith('DISABLED') and filename.lower().endswith('.ini'):
             continue
@@ -179,10 +343,10 @@ def process_folder(folder_path):
 
         filepath = os.path.join(folder_path, filename)
         if os.path.isdir(filepath):
-            process_folder(filepath)
+            process_folder(filepath, mode=mode, buffer_parts=buffer_parts)
         elif filename.endswith('.ini'):
             print('Found .ini file:', filepath)
-            upgrade_ini(filepath)
+            upgrade_ini(filepath, mode=mode, buffer_parts=buffer_parts)
 
 
 def report_skipped_unfixable(ini):
@@ -199,7 +363,6 @@ def report_skipped_unfixable(ini):
     print('! {} part(s) were left untouched: the model changed in a newer game '
           'version,'.format(len(skipped)))
     print('! so a hash replacement there would reuse old geometry and corrupt the mod.')
-    print('! This is deliberate - see AIWorks/transisi_tidak_dapat_diperbaiki.json.')
     for hash, component, era in skipped:
         print('    - {:8} {}{}'.format(hash, component,
                                     ' (changed in %s)' % era if era else ''))
@@ -219,15 +382,15 @@ def report_failed_parts(ini):
     print()
     print('! {} part(s) could not be repaired: the command chain stopped there,'.format(len(failed)))
     print('! so the rest of that part was left as it was.')
-    for hash, command in failed:
-        print('    - {:8} {}'.format(hash, command))
+    for hash in failed:
+        print('    - {:8}'.format(hash))
     print()
 
 
-def upgrade_ini(filepath):
+def upgrade_ini(filepath, mode='all', buffer_parts=None):
     try:
         # Errors occuring here is fine as no write operations to the ini nor any buffers are performed
-        ini = Ini(filepath).upgrade()
+        ini = Ini(filepath).upgrade(mode, buffer_parts)
     except Exception as x:
         print('Error occurred: {}'.format(x))
         print('No changes have been applied to {}!'.format(filepath))
@@ -283,6 +446,16 @@ class Ini():
         self._touched = False
         self._done_hashes = set()
 
+        # Agenda 4: how many commands this flow deliberately left for the other one (printed once
+        # per file, so a user who only ran one flow knows the work is not finished).
+        self.deferred_buffer = 0
+        self.deferred_hash = 0
+        # Buffer commands the selection deliberately switched off (printed once per file so a
+        # "Fix Buffers"-only run does not look silent about the stride work it skipped).
+        self.skipped_buffer_parts = 0
+        # Which buffer fixes this run may perform; replaced by `upgrade()`.
+        self._buffer_parts = DEFAULT_BUFFER_PARTS
+
         # Only write the modified buffers at the very end after the ini is saved, since
         # the ini can be backed up, while backing up buffers is not not reasonable.
         # Buffer with multiple fixes: will be read from the mod directory for the first
@@ -309,15 +482,28 @@ class Ini():
         # in uppercase used to be skipped with "No tasks available".
         pattern = re.compile(r'(?:^|\n)\s*hash\s*=\s*([a-f0-9]*)', flags=re.IGNORECASE)
         self._hashes = [h.lower() for h in pattern.findall(self.content)]
+
+        # `_file_hashes` stays put: the forward buffer walk runs under the hash the file carries,
+        # even after the hash loop has drained `_hashes`.
+        self._file_hashes = list(self._hashes)
     
-    def upgrade(self):
+    def upgrade(self, mode='all', buffer_parts=None):
+        self._buffer_parts = normalize_buffer_parts(buffer_parts)
         while len(self._hashes) > 0:
             hash = self._hashes.pop()
             if hash not in self._done_hashes:
                 if hash in hash_commands:
-                    print(f'\tProcessing {hash}:')
-                    default_args = DefaultArgs(hash=hash, ini=self, data={}, tabs=2)
-                    self.execute(hash_commands[hash], default_args)
+                    commands = hash_commands[hash]
+                    if mode == 'buffer' and not self.buffer_commands_in(commands):
+                        # Nothing this flow can do here. Running it anyway would print the
+                        # block's `log` lines - hash-flow labels for work that is deferred -
+                        # so only its counters are added (the totals `execute` reports).
+                        self.count_deferred(commands)
+                    else:
+                        print(f'\tProcessing {hash}:')
+                        default_args = DefaultArgs(hash=hash, ini=self, data={}, tabs=2, mode=mode,
+                                                   buffer_parts=self._buffer_parts)
+                        self.execute(commands, default_args)
                 else:
                     print(f'\tSkipping {hash}: No tasks available')
             else:
@@ -329,11 +515,172 @@ class Ini():
         # to the standalone remapper tools to avoid double-remap conflicts.
         # See: Jane.remapper.py / Dialyn.remapper.py
 
+        # Agenda 4 step 0: blocks that are only reachable through the `; hash` trail. The pass
+        # runs buffer commands only, so hash mode has nothing to do there.
+        if mode != 'hash':
+            self.run_trail_pass()
+        # ... and blocks the hash flow would only reach later (buffer mode cannot walk the chain by
+        # running `update_hash`, so it reads the chain from the command table).
+        if mode == 'buffer':
+            self.run_buffer_chain()
+
+        if self.deferred_buffer:
+            print('\t+ {} buffer command(s) left to the buffer flow'.format(self.deferred_buffer))
+        if self.deferred_hash:
+            print('\t+ {} hash command(s) left to the hash flow'.format(self.deferred_hash))
+        if self.skipped_buffer_parts:
+            print('\t+ {} buffer command(s) skipped by the fix selection'
+                  .format(self.skipped_buffer_parts))
+
         return self
 
+    def buffer_commands_in(self, commands):
+        """Commands of one block the current buffer selection lets run."""
+        enabled = buffer_command_names(self._buffer_parts)
+        return [command for command in commands
+                if getattr(command[0], '__name__', '') in enabled]
+
+    def count_deferred(self, commands):
+        """Add a skipped block to the counters `execute` keeps, without printing anything."""
+        enabled = buffer_command_names(self._buffer_parts)
+        for command in commands:
+            name = getattr(command[0], '__name__', '')
+            if name in NEUTRAL_COMMAND_NAMES:
+                continue
+            if name in BUFFER_COMMAND_NAMES:
+                if name not in enabled:
+                    self.skipped_buffer_parts += 1
+            else:
+                self.deferred_hash += 1
+
+    def run_trail_pass(self):
+        r"""Run the buffer commands of blocks the `; hash` trail still points at.
+
+        After the hash flow moved a hash, the old block is no longer reachable through the
+        active hashes in the file. Five `blend` blocks live only in such old blocks, so their
+        remap would be lost forever. Every decision is still made from the file itself (trail,
+        `;stride`, `;blend_indices`, ledger, buffer size), so running this pass in either order
+        gives the same bytes; nothing here writes a `hash` line.
+        """
+        todo = []
+        for trail_hash, active_hash in trail_hash_pairs(self.content):
+            # A block the active hashes already ran needs nothing from the trail.
+            if trail_hash in self._done_hashes:
+                continue
+            buffer_commands = self.buffer_commands_in(hash_commands.get(trail_hash, ()))
+            if buffer_commands:
+                todo.append((trail_hash, active_hash, buffer_commands))
+
+        results = [self.run_buffer_block(trail_hash, active_hash, commands,
+                                         'section hash {}, `; hash` trail'.format(active_hash))
+                   for trail_hash, active_hash, commands in todo]
+        changed = results.count('wrote')
+        warned = results.count('warned')
+
+        # One line instead of one per buffer - but a guard that refused to write must never
+        # disappear, because that warning is the only signal that the mod needs a look.
+        if todo and not changed:
+            print('\tTrail: {} block(s) reached through `; hash`, {}'.format(
+                len(todo),
+                '{} with a warning'.format(warned) if warned else 'nothing to fix'))
+
+    def run_buffer_chain(self):
+        r"""Run the buffer commands of the blocks the hash flow would reach after this hash.
+
+        Buffer mode writes no hash line, so `update_hash` cannot be run to learn where the chain
+        goes. The targets are literals in the module table (`(update_hash, ('5c33833e',))`), so
+        the chain is read from there and nothing is written to discover it. Every block runs under
+        the hash the file carries now - like the trail pass, which walks the same chain backwards -
+        and a buffer whose section does not exist yet reports "no section" and writes nothing.
+        """
+        ahead = wrote = 0
+        for active_hash in dict.fromkeys(self._file_hashes):
+            current, seen = active_hash, {active_hash}
+            for _hop in range(MAX_CHAIN_HOPS):
+                targets = [target for target in forward_hashes(hash_commands.get(current, ()))
+                           if target not in seen]
+                if not targets:
+                    break
+                current = targets[0]
+                seen.add(current)
+                commands = self.buffer_commands_in(hash_commands.get(current, ()))
+                if not commands:
+                    continue
+                ahead += 1
+                if self.run_buffer_block(current, active_hash, commands,
+                                         'forward chain, section hash {}'
+                                         .format(active_hash)) == 'wrote':
+                    wrote += 1
+
+        if ahead and not wrote:
+            print('\tChain: {} block(s) ahead of the file hash, nothing to fix'.format(ahead))
+
+    def run_buffer_block(self, block_hash, section_hash, commands, note):
+        r"""Run one buffer-only block and report it; `note` ends the header line.
+
+        Returns `'wrote'`, `'warned'` (a guard refused to write) or `None` (already fixed).
+        """
+        previous_touched = self._touched
+        self._touched = False                   # measure this block only
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.execute(commands, DefaultArgs(hash=block_hash, ini=self, data={}, tabs=2,
+                                               section_hash=section_hash, mode='buffer',
+                                               buffer_parts=self._buffer_parts))
+        touched = self._touched
+        self._touched = previous_touched or touched
+
+        lines = [line for line in output.getvalue().splitlines() if line.strip()]
+        if not touched:
+            # Already fixed: keep only the guards that refused to write, so an up-to-date mod does
+            # not repeat one "Skipping ..." line per buffer on every run.
+            lines = [line for line in lines if WARNING_LINE_RE.search(line)]
+            if not lines:
+                return None
+
+        print('\tProcessing {}: buffer only ({})'.format(block_hash, note))
+        for line in lines:
+            print(line)
+        return 'wrote' if touched else 'warned'
+
     def execute(self, commands, default_args):
+        # Neutral `log` lines describe the command that follows them, so outside `all` they
+        # are held back for one step: a `log` right before a buffer command the flow leaves
+        # to the other one is dropped together with it (`Fix Buffers` alone no longer prints
+        # the stride conversion line, hash mode no longer prints the buffer work it defers).
+        # Any other command, or the end of the list, flushes them, so every log that is still
+        # true keeps its place.
+        pending_logs = []
+
+        def flush_logs():
+            for pending in pending_logs:
+                args = pending[1] if len(pending) > 1 else {}
+                log_command = pending[0](**args) if isinstance(args, dict) else pending[0](*args)
+                log_command.execute(default_args)
+            pending_logs.clear()
+
         for command in commands:
             clss = command[0]
+            name = getattr(clss, '__name__', '')
+            if name == 'log' and default_args.mode in ('buffer', 'hash'):
+                pending_logs.append(command)
+                continue
+            if not command_allowed(clss, default_args.mode, default_args.buffer_parts):
+                # Counted, not printed: one line per file is enough, and the skipped class is
+                # the other flow's job (`hash` skips .buf work, `buffer` skips hash work).
+                if name in BUFFER_COMMAND_NAMES:
+                    # Both flows leave buffer work to the other one: `hash` defers it and
+                    # `buffer` switches it off, so its log lines go with it either way.
+                    if default_args.mode == 'hash':
+                        self.deferred_buffer += 1
+                    else:
+                        self.skipped_buffer_parts += 1
+                    pending_logs.clear()
+                else:
+                    self.deferred_hash += 1
+                    flush_logs()
+                continue
+            flush_logs()
             args = command[1] if len(command) > 1 else {}
             instance = clss(**args) if isinstance(args, dict) else clss(*args) 
             result: ExecutionResult = instance.execute(default_args)
@@ -342,7 +689,7 @@ class Ini():
             if result.failed:
                 # The chain stops here, but the rest of the file is still saved - so the failure
                 # has to stay visible (`report_failed_parts`).
-                self.failed_hashes.append((default_args.hash, getattr(clss, '__name__', '?')))
+                self.failed_hashes.append(default_args.hash)
                 print()
                 return
 
@@ -357,8 +704,10 @@ class Ini():
                 self.execute(result.queue_commands, default_args)
 
             if result.signal_break:
+                flush_logs()
                 return
 
+        flush_logs()
         return default_args
 
     def save(self):
@@ -531,6 +880,45 @@ class Ini():
                              flags=re.IGNORECASE | re.MULTILINE)
         return any(pattern.search(block) for block in self.section_blocks(title))
 
+    def rename_variant_anchor(self, hash, title, section_content=''):
+        r"""Rename a bare anchor an older run titled after a variant skin.
+
+        `add_section_if_missing` only checks whether the hash exists, so once a base-character
+        mod got `[TextureOverrideJaneDoeNocturneOfLight.Hair.IB]` from an older run (last module
+        won) every later run kept that title, even though the engine now adds the section as
+        `[TextureOverrideJaneDoe.Hair.IB]`.  The hash is unchanged and VF2 matches sections by
+        hash, so only the label is wrong - but it names the wrong character in a base mod.
+
+        Renames only a bare anchor (hash line plus `section_content`, nothing else) that still
+        carries a demoted skin's title, in a BASE mod (a skin mod carries hashes only that skin
+        defines), and only when it is the sole copy - an existing correctly titled section or a
+        duplicated anchor is left alone.  Returns the old title, or None when nothing changed.
+        """
+        hash = str(hash).lower()
+        variant_titles = VARIANT_SECTION_TITLES.get(hash)
+        if not variant_titles or not title or title in variant_titles:
+            return None
+        if (set(self._hashes) | self._done_hashes) & VARIANT_EXCLUSIVE_HASHES.get(hash, set()):
+            return None
+        hash_line = re.compile(r'^\s*;?\s*hash\s*=\s*%s\s*$' % re.escape(hash),
+                               flags=re.IGNORECASE | re.MULTILINE)
+        if any(hash_line.search(block) for block in self.section_blocks(title)):
+            return None
+
+        expected = 'hash = {}\n{}'.format(hash, section_content).strip()
+        candidates = [(old, block) for old in variant_titles
+                      for block in self.section_blocks(old)]
+        if len(candidates) != 1:
+            return None
+        old_title, body = candidates[0]
+        if body.strip() != expected:
+            return None
+
+        pattern = re.compile(r'^\[TextureOverride%s\]' % re.escape(old_title), flags=re.MULTILINE)
+        self.content = pattern.sub(lambda match: '[TextureOverride{}]'.format(title),
+                                   self.content, count=1)
+        return old_title
+
 
 # MARK: Commands
 
@@ -592,6 +980,14 @@ class DefaultArgs():
     ini  : Ini
     tabs : int
     data : dict[str, str]
+    # Set only by the `; hash` trail pass: the hash the file carries NOW, while `hash` stays the
+    # historical block being executed. Buffer commands look sections up under this value.
+    section_hash : str = None
+    # Agenda 4: which command classes may run - 'all' (default), 'hash', or 'buffer'.
+    mode : str = 'all'
+    # Buffer mode only: which buffer fixes run - a subset of {'stride', 'buffers'}.
+    # The default keeps both, so a caller that does not pass anything is unchanged.
+    buffer_parts : frozenset = DEFAULT_BUFFER_PARTS
 
 
 @dataclass
@@ -1008,6 +1404,15 @@ class transfer_indexed_sections():
                   'sections cannot be rebuilt.'.format(', '.join(sorted(missing))))
             return ExecutionResult(failed=True)
 
+        # The rebuild drops every indexed section of this hash, so an index in neither map
+        # (a hand-written section, or a segmentation this map was never made for) is deleted
+        # without being asked: say so.  An index that IS mapped from src but lost its target
+        # is the intended shrink and stays silent.
+        outside = current_indices - src_needed - trg_needed
+        if outside:
+            print('Indexed transfer: index(es) {} are not in the index map, so their '
+                  'sections are removed.'.format(', '.join(sorted(outside))))
+
         unindexed_ib_content = '\n'.join([
             f'[TextureOverride{title}IB]',
             f'hash = {hash}',
@@ -1048,6 +1453,14 @@ class transfer_indexed_sections():
         )
 
 
+# Patterns used by `check_indexed_sections` more than once.
+SECTION_TITLE_RE = re.compile(r'\s*\[(?:Texture|Shader)Override([^\]]*)\]')
+MATCH_FIRST_RE   = re.compile(r'\nmatch_first_index\s*=\s*([0-9]+)')
+MATCH_COUNT_RE   = re.compile(r'\nmatch_index_count\s*=\s*([0-9]+)')
+HANDLING_SKIP_RE = re.compile(r'(?im)^[ \t]*handling[ \t]*=[ \t]*skip[ \t]*$')
+DRAW_AUTO_RE     = re.compile(r'(?im)^[ \t]*drawindexed[ \t]*=[ \t]*auto[ \t]*$')
+
+
 def indexed_segments(indices, counts):
     """`[(start, count|None)]` for an index map, deriving missing counts.
 
@@ -1085,6 +1498,14 @@ class check_indexed_sections():
     sections whose index no longer exists.  A missing `ib = null` section is
     only reported - creating it stays the transfer entry's job on purpose, so a
     report-only run can never change the ini.
+
+    Two detections cover the "new segment" case: an indexed section without
+    `match_index_count` while the map gained a segment (it then covers the new
+    segment as well), and an old-style `handling = skip` + `drawindexed = auto`
+    section without `match_first_index` (it draws every index of the IB).  Both
+    are reported by default; `fix=True` writes the bound - `match_index_count`
+    taken from the derivable next-segment start, and `match_first_index = 0`.
+    The count of the LAST segment is never derived, so it is never invented.
     """
     src_indices : tuple[str] = None
     src_counts  : tuple[str] = None
@@ -1093,77 +1514,140 @@ class check_indexed_sections():
     drop_indices: tuple[str] = None
     fix         : bool = False
 
+    # --------------------------------------------------------------- writing
+    @staticmethod
+    def title_of(block):
+        """`[TextureOverride...]` name inside a section block ('' when absent)."""
+        found = SECTION_TITLE_RE.match(block)
+        return found.group(1) if found else ''
+
+    @staticmethod
+    def insert(block, anchor, line):
+        """`block` with `line` inserted after the first `anchor = ...` line."""
+        filled = re.sub(r'(\n' + anchor + r'[ \t]*=[^\n]*)',
+                        lambda match: match.group(1) + '\n' + line, block, count=1)
+        return None if filled == block else filled
+
+    @staticmethod
+    def apply_edits(content, edits):
+        """Apply `(start, end, replacement)` bottom-up so earlier offsets stay valid."""
+        for start, end, replacement in reversed(edits):
+            content = content[:start] + replacement + content[end:]
+        return content
+
     def execute(self, default_args: DefaultArgs):
         ini  = default_args.ini
         hash = default_args.hash
 
-        expected = {start: count for start, count in
-                    indexed_segments(self.trg_indices, self.trg_counts) if count is not None}
-        legacy   = {count for _start, count in
-                    indexed_segments(self.src_indices, self.src_counts) if count is not None}
+        trg_segments = indexed_segments(self.trg_indices, self.trg_counts)
+        src_segments = indexed_segments(self.src_indices, self.src_counts)
+        expected = {start: count for start, count in trg_segments if count is not None}
+        legacy   = {count for _start, count in src_segments if count is not None}
         trg_set  = {str(i) for i in (self.trg_indices or ()) if str(i) != '-1'}
         drop_set = {str(i) for i in (self.drop_indices or ())}
+        # The map gained a segment in a newer game version: sections written for the
+        # old segmentation can now cover (or redraw) the new one.
+        added_segment  = bool(src_segments) and len(trg_segments) > len(src_segments)
+        last_trg_start = str(trg_segments[-1][0]) if trg_segments else None
 
-        sections = []
-        for section in get_section_hash_pattern(hash).finditer(ini.content):
+        content = ini.content
+
+        # 1) Old-style whole-IB sections (`handling = skip` + `drawindexed = auto`
+        #    without `match_first_index`) draw every index of the IB, so they would
+        #    draw the segment the map gained.  Visited first: with `fix` they become
+        #    indexed sections, and step 2 then compares the section it just wrote.
+        auto_notes, auto_edits = [], []
+        if added_segment:
+            for section in get_section_hash_pattern(hash).finditer(content):
+                block = section.group(1)
+                if MATCH_FIRST_RE.search(block) or not (
+                        HANDLING_SKIP_RE.search(block) and DRAW_AUTO_RE.search(block)):
+                    continue
+                title  = self.title_of(block)
+                filled = self.insert(block, 'hash', 'match_first_index = 0') if self.fix else None
+                if filled:
+                    auto_edits.append((section.start(1), section.end(1), filled))
+                    auto_notes.append(
+                        '+ {}: match_first_index = 0 added so the new segment {} '
+                        'stays out'.format(title, last_trg_start))
+                else:
+                    auto_notes.append(
+                        '! {}: handling = skip + drawindexed = auto without '
+                        'match_first_index; the new segment {} is drawn as well '
+                        '(suggest match_first_index = 0)'.format(title, last_trg_start))
+        # Bottom-up keeps the earlier offsets valid, so the scan below can run on the
+        # already-updated text and report its own offsets.
+        content = self.apply_edits(content, auto_edits)
+
+        # 2) Indexed sections, each compared with the segment of the map it came from.
+        notes, edits = [], []
+        present, seen = set(), set()
+        for section in get_section_hash_pattern(hash).finditer(content):
             block = section.group(1)
-            first = re.search(r'\nmatch_first_index\s*=\s*([0-9]+)', block)
+            first = MATCH_FIRST_RE.search(block)
             if not first:
                 continue
-            count = re.search(r'\nmatch_index_count\s*=\s*([0-9]+)', block)
-            sections.append((section.start(1), section.end(1), block,
-                             first.group(1), count.group(1) if count else None))
-        if not sections:
-            return ExecutionResult()
+            index  = first.group(1)
+            count  = MATCH_COUNT_RE.search(block)
+            count  = count.group(1) if count else None
+            title  = self.title_of(block)
+            start, end = section.start(1), section.end(1)
 
-        notes   = []
-        changed = 0
-        content = ini.content
-        present = set()
-        seen    = set()
-        # Descending order keeps the earlier match offsets valid while rewriting.
-        for start, end, block, index, count in reversed(sections):
-            found = re.match(r'\s*\[(?:Texture|Shader)Override([^\]]*)\]', block)
-            title = found.group(1) if found else ''
             if index in seen:
                 notes.append('! {}: duplicate section for index {}'.format(title, index))
             seen.add(index)
             present.add(index)
+
             if index in drop_set:
                 notes.append('! {}: index {} no longer exists in the new segments '
                              '(section should be commented)'.format(title, index))
                 if self.fix:
-                    commented = '\n'.join('; ' + line for line in block.splitlines())
-                    content = content[:start] + commented + content[end:]
-                    changed += 1
+                    edits.append((start, end, '\n'.join(
+                        '; ' + line for line in block.splitlines())))
                 continue
-            # A section without `match_index_count` is a valid state (the transfer writes
-            # indexed sections without counts); only an existing, wrong value is repaired.
+
+            # A section without `match_index_count` is a valid state (the transfer
+            # writes indexed sections without counts); only an existing, wrong value
+            # is repaired, and a missing bound only matters once the map grew.
             want = expected.get(index)
             if want is not None and count is not None and count != want:
                 why = 'stale legacy count' if count in legacy else 'mismatch'
                 notes.append('! {}: match_index_count = {} -> {} ({})'.format(
                     title, count, want, why))
                 if self.fix:
-                    fixed = re.sub(r'(\nmatch_index_count\s*=\s*)[0-9]+',
-                                   r'\g<1>{}'.format(want), block, count=1)
-                    content = content[:start] + fixed + content[end:]
-                    changed += 1
+                    edits.append((start, end, re.sub(
+                        r'(\nmatch_index_count\s*=\s*)[0-9]+',
+                        lambda match: match.group(1) + want, block, count=1)))
             elif index not in trg_set:
                 notes.append('! {}: index {} is outside the index map '
                              '(left untouched)'.format(title, index))
-            # A target segment whose count cannot be derived (the last one) is a
-            # valid state: only membership is checked, never an invented count.
+            elif added_segment and count is None and want is not None \
+                    and index != last_trg_start:
+                # Derivable count, absent value: without it the section covers the new
+                # segment too.  Reported by default; `fix` writes the bound.
+                filled = self.insert(block, 'match_first_index',
+                                     'match_index_count = {}'.format(want)) if self.fix else None
+                if filled:
+                    edits.append((start, end, filled))
+                    notes.append('+ {}: index {} got match_index_count = {} so the new '
+                                 'segment {} stays out'.format(
+                                     title, index, want, last_trg_start))
+                else:
+                    notes.append('! {}: index {} has no match_index_count; without it '
+                                 'the new segment {} is covered as well '
+                                 '(expected {})'.format(title, index, last_trg_start, want))
+            # A target segment whose count cannot be derived (the last one) is a valid
+            # state: only membership is checked, never an invented count.
+        content = self.apply_edits(content, edits)
 
-        # The sections were visited bottom-up so that the earlier match offsets stay valid
-        # while rewriting; put the report back into reading order.
-        notes.reverse()
+        # 3) A `-1` source segment needs the skeleton section the transfer writes.
+        if present:
+            for src_index, trg_index in zip(self.src_indices or (), self.trg_indices or ()):
+                if str(src_index) == '-1' and str(trg_index) != '-1' \
+                        and str(trg_index) not in present:
+                    notes.append('! missing section for index {} (ib = null)'.format(trg_index))
 
-        for src_index, trg_index in zip(self.src_indices or (), self.trg_indices or ()):
-            if str(src_index) == '-1' and str(trg_index) != '-1' \
-                    and str(trg_index) not in present:
-                notes.append('! missing section for index {} (ib = null)'.format(trg_index))
-
+        changed = len(auto_edits) + len(edits)
         if changed:
             ini.content = content
 
@@ -1172,7 +1656,7 @@ class check_indexed_sections():
             failed         = False,
             signal_break   = False,
             queue_hashes   = None,
-            queue_commands = tuple((log, (note,)) for note in notes),
+            queue_commands = tuple((log, (note,)) for note in (auto_notes + notes)),
         )
 
 
@@ -1364,6 +1848,19 @@ class add_section_if_missing():
             self.equiv_hashes = (self.equiv_hashes,)
         for equiv_hash in self.equiv_hashes:
             if ini.has_hash(equiv_hash) or ini.has_hash_in_section(equiv_hash, self.section_title):
+                renamed = ini.rename_variant_anchor(equiv_hash, self.section_title,
+                                                    self.section_content)
+                if renamed:
+                    return ExecutionResult(
+                        touched        = True,
+                        failed         = False,
+                        signal_break   = False,
+                        queue_hashes   = None,
+                        queue_commands = (
+                            (log, ('+ Renaming Section', equiv_hash,
+                                   f'[...{renamed}] -> [...{self.section_title}]',)),
+                        ),
+                    )
                 return ExecutionResult(
                     touched        = False,
                     failed         = False,
@@ -1474,7 +1971,10 @@ class zzz_13_remap_texcoord():
             offset += struct.calcsize(f'<{format_chunk}')
             offsets.append(offset)
 
-        pattern = get_section_hash_pattern(hash)
+        # Agenda 4: a block reached through the `; hash` trail must find the section under the
+        # hash the file carries now, because this block's own hash is only a comment by then.
+        lookup = default_args.section_hash or hash
+        pattern = get_section_hash_pattern(lookup)
         section_match = pattern.search(ini.content)
         if not section_match:
             print('{}Skipping texcoord remap {}: no [Texture|Shader]Override section with this hash'.format('\t'*tabs, hash))
@@ -1623,6 +2123,11 @@ class zzz_13_remap_texcoord():
 @dataclass
 class zzz_12_shrink_texcoord_color():
     id: str
+    # Optional: the stride the converted layout must have.  A block from the legacy era only
+    # sees that era's mods, so `declared - 12` is enough; a block that also serves mods already
+    # converted by an earlier run MUST pass this, or a correct 4B buffer is shrunk again
+    # (24 -> 12).  Left empty the old behaviour is kept.
+    new_stride: int = None
 
     def execute(self, default_args: DefaultArgs):
         # GUARD (Fase 4): the texcoord colour buffer shrinks by 12 bytes per vertex
@@ -1635,7 +2140,10 @@ class zzz_12_shrink_texcoord_color():
         hash = default_args.hash
         tabs = default_args.tabs
 
-        pattern = get_section_hash_pattern(hash)
+        # Agenda 4: same `section_hash` indirection as `zzz_13` - the trail pass reaches this
+        # block while the section already carries the current hash.
+        lookup = default_args.section_hash or hash
+        pattern = get_section_hash_pattern(lookup)
         section_match = pattern.search(ini.content)
         if not section_match:
             print('{}Skipping texcoord colour shrink: no [Texture|Shader]Override section with this hash'.format('\t'*tabs))
@@ -1690,7 +2198,8 @@ class zzz_12_shrink_texcoord_color():
                 verdict, new_stride = buffer_state(
                     declared_stride, len(buffer),
                     read_stride_marker(resource_section_match.group(1)),
-                    recorded_buffer(buffer_filepath, buffer, 'zzz_12_shrink:'))
+                    recorded_buffer(buffer_filepath, buffer, 'zzz_12_shrink:'),
+                    self.new_stride, buffer)
                 if verdict == 'uncertain':
                     print('{}[X] WARNING [{}]! {} bytes do not fit the stride {} this section declares '
                           '(converted buffers are {} bytes/vertex), so nothing was written for it.'
@@ -1789,8 +2298,14 @@ class update_buffer_blend_indices():
         fix_id = blend_fix_id(self.old_indices, self.new_indices)
         blend_stride = 32
 
-        pattern = get_section_hash_pattern(self.hash)
-        section_match = pattern.search(ini.content)
+        # Agenda 4: try this block's own anchor first, then the hash the file carries now
+        # (`section_hash`), so a block reached through the `; hash` trail still finds its section.
+        lookup = self.hash
+        section_match = get_section_hash_pattern(lookup).search(ini.content)
+        if not section_match and default_args.section_hash \
+                and str(default_args.section_hash).lower() != str(self.hash).lower():
+            lookup = default_args.section_hash
+            section_match = get_section_hash_pattern(lookup).search(ini.content)
         if not section_match:
             print('{}Skipping blend index remap: no [Texture|Shader]Override section with this hash'.format('\t'*tabs))
             return ExecutionResult(touched=False)
@@ -1894,6 +2409,96 @@ class update_buffer_blend_indices():
         )
 
 # MARK: Character Data Loader
+
+# `hash -> titles` that only a DEMOTED variant skin used for that hash, and the hashes only
+# those skins carry; both filled by `preferred_hash_owners`.  `Ini.rename_variant_anchor`
+# uses them to rename a bare anchor an older run created with the skin's title, but NOT
+# inside a skin mod (24 Nov 2026).
+VARIANT_SECTION_TITLES = {}
+VARIANT_EXCLUSIVE_HASHES = {}
+
+
+def variant_anchor_data(blocks, names, base, key):
+    r"""What a demoted skin module says about `key`: its anchor titles, and hashes only it has.
+
+    A skin module usually adds the anchor of its IB hash from its TEXTURE hashes
+    (`add_section_if_missing('3275b812', 'JaneDoeNocturneOfLight.Hair.IB', ...)` inside the
+    `b33a9770`/`40fca454` blocks), so the title is not in `blocks[skin][key]` itself but
+    anywhere in that module's blocks.  The exclusive hashes are what lets
+    `Ini.rename_variant_anchor` keep the author's title inside a skin mod.
+    """
+    base_hashes = set(blocks[base])
+    titles, exclusive = set(), set()
+    for name in names:
+        if name == base:
+            continue
+        exclusive.update(set(blocks[name]) - base_hashes)
+        for commands in blocks[name].values():
+            for command in commands:
+                if command[0] is not add_section_if_missing or len(command) < 2:
+                    continue
+                args = command[1]
+                if not isinstance(args, tuple) or len(args) < 2 or not isinstance(args[1], str):
+                    continue
+                targets = args[0] if isinstance(args[0], tuple) else (args[0],)
+                if key in tuple(str(target).lower() for target in targets):
+                    titles.add(args[1])
+    return titles, exclusive
+
+
+def preferred_hash_owners(merged_commands, loaded_blocks):
+    r"""Let the BASE character own the hashes its variant skins repeat.
+
+    A skin module (`JaneDoeNocturneOfLight`, `AliceSeaOfTime`, `BelleSummerSkies`, ...)
+    repeats many hashes of the character it is based on.  `dict.update()` lets the last
+    module win, so in a base-character mod the block that ran belonged to the skin and the
+    section it created was titled after that skin
+    (`[TextureOverrideJaneDoeNocturneOfLight.Hair.IB]`).
+
+    When one module name is a prefix of every other owner - `JaneDoe` is a prefix of
+    `JaneDoeNocturneOfLight` - that base module's block is used instead.  Hashes shared by
+    characters with no such relation keep the previous behaviour (last module wins), so
+    only variant skins are affected.
+
+    `loaded_blocks` is a list of `(character_name, {hash: commands})`; returns the number of
+    hashes that were switched to their base module.  The titles the demoted skins used for a
+    switched hash are recorded in `VARIANT_SECTION_TITLES`, so a section an older run titled
+    after the skin is renamed as well instead of being left behind.
+
+    A `check_indexed_sections` with `fix=True` that the caller attached to the replaced
+    block is carried over: it is the repair derived from that module's index map, and
+    switching the block would throw it away (Velina's stale `match_index_count` stopped
+    being corrected, 23 Nov 2026).  A report-only check is not carried: it writes nothing,
+    and keeping it re-routes the section that `add_ib_check_if_missing` adds for the same
+    hash through the variant's queue, which titles it after the skin again.
+    """
+    owners = {}
+    for name, commands in loaded_blocks:
+        for key in commands:
+            owners.setdefault(key, []).append(name)
+    blocks = dict(loaded_blocks)
+
+    switched = 0
+    for key, names in owners.items():
+        if len(names) < 2:
+            continue
+        base = min(names, key=len)
+        if all(name == base or name.startswith(base) for name in names):
+            base_commands = list(blocks[base][key])
+            attached = [command for command in merged_commands.get(key, ())
+                        if command[0] is check_indexed_sections
+                        and isinstance(command[1], dict) and command[1].get('fix')
+                        and all(item[0] is not check_indexed_sections
+                                for item in base_commands)]
+            merged_commands[key] = base_commands + attached
+            titles, exclusive = variant_anchor_data(blocks, names, base, key)
+            if titles:
+                VARIANT_SECTION_TITLES[key] = titles
+                VARIANT_EXCLUSIVE_HASHES[key] = exclusive
+            switched += 1
+    return switched
+
+
 def load_character_modules():
     """
     Dynamically loads all character modules from PlayerCharacterPYData folder.
@@ -1931,17 +2536,25 @@ def load_character_modules():
     }
     
     merged_commands = {}
+    loaded_blocks = []
     
     sys.path.insert(0, str(character_data_path.parent))
     
     try:
-        character_files = [f for f in character_data_path.glob('*.py') 
-                          if f.name != '__init__.py']
+        if character_data_path.is_dir():
+            # Source tree / onedir build: the folder itself is the roster.
+            character_files = [f for f in character_data_path.glob('*.py')
+                               if f.name != '__init__.py']
+            character_names = sorted(f.stem for f in character_files)
+        else:
+            # Onefile build keeps the modules inside the PYZ archive, so there is no folder to
+            # list; CHARACTERS is the roster there and check-init-sync.py keeps it in step with
+            # the files, so a module that is missing from one is missing from both.
+            character_names = sorted(importlib.import_module('PlayerCharacterPYData').CHARACTERS)
         
-        print(f'Loading {len(character_files)} character modules...')
+        print(f'Loading {len(character_names)} character modules...')
         
-        for char_file in sorted(character_files):
-            char_name = char_file.stem
+        for char_name in character_names:
             try:
                 module = importlib.import_module(f'PlayerCharacterPYData.{char_name}')
                 
@@ -1953,7 +2566,8 @@ def load_character_modules():
                         print(f'  Warning: {char_name} has hash collisions: {collisions}')
                     
                     merged_commands.update(char_commands)
-                    print(f'  [V] Loaded {char_name}: {len(char_commands)} hashes')
+                    loaded_blocks.append((char_name, char_commands))
+                    print(f'  [V] Loaded {char_name}')
                 else:
                     print(f'  [X] Skipped {char_name}: missing get_hash_commands()')
                     
@@ -1964,7 +2578,15 @@ def load_character_modules():
         if checks:
             print(f'[V] Indexed section checks attached: {checks}')
 
-        print(f'Total hashes loaded: {len(merged_commands)}\n')
+        # Hashes a variant skin repeats: keep them on the base character, so a section the
+        # engine adds is not titled after the skin.  Runs last on purpose - the ownership it
+        # installs decides which block titles the sections, and `preferred_hash_owners`
+        # keeps the checks `register_index_checks` just attached.
+        switched = preferred_hash_owners(merged_commands, loaded_blocks)
+        if switched:
+            print('[V] Variant-skin hashes follow the base character')
+
+        print()
         
     finally:
         sys.path.remove(str(character_data_path.parent))

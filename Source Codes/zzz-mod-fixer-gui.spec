@@ -3,6 +3,20 @@
 PyInstaller Spec File for ZZZ Mod Fixer GUI
 """
 
+import importlib.util
+import os
+import sys
+
+from PyInstaller.utils.hooks import collect_submodules
+
+# Character modules ship inside the PYZ archive instead of the extracted payload: the onefile
+# bootloader re-extracts every datas entry on each launch, so importing them as a frozen
+# package keeps ~100 files out of %TEMP% and hides no executable code from the scanner.
+_ASSETS_DIR = os.path.join(SPECPATH, 'Assets')
+if _ASSETS_DIR not in sys.path:
+    sys.path.insert(0, _ASSETS_DIR)
+_CHARACTER_MODULES = collect_submodules('PlayerCharacterPYData')
+
 block_cipher = None
 
 a = Analysis(
@@ -10,7 +24,6 @@ a = Analysis(
     pathex=['Assets', '.'],
     binaries=[],
     datas=[
-        ('Assets/PlayerCharacterPYData/*.py', 'Assets/PlayerCharacterPYData'),
         ('Assets/Icons/*.png', 'Assets/Icons'),
         ('Assets/Guide/*.md', 'Assets/Guide'),
         ('Config/config.json', 'Config'),
@@ -19,7 +32,11 @@ a = Analysis(
         ('Dialyn.remapper.py', '.'),
         ('zzz-mod-fixer-rollback.py', '.'),
     ],
-    hiddenimports=['tkinterweb', 'markdown', 'dataclasses', 'urllib.request'],
+    hiddenimports=_CHARACTER_MODULES + [
+        # Optional: the Guides tab shows an install hint when these are missing.
+        name for name in ('tkinterweb', 'markdown')
+        if importlib.util.find_spec(name)
+    ] + ['dataclasses', 'urllib.request'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
@@ -51,6 +68,20 @@ a = Analysis(
     noarchive=False,
 )
 
+# Tcl/Tk bundles demos, message catalogs and the full tz database that this tool never
+# touches.  Dropping them removes ~840 tiny files the onefile bootloader would otherwise
+# write to and delete from %TEMP% on every single launch.
+_DROP_TCL_PARTS = ('/demos/', '/msgs/', '/tzdata/')
+
+
+def _keep_payload(entry):
+    dest = '/' + entry[0].replace('\\', '/').lower()
+    return not any(part in dest for part in _DROP_TCL_PARTS)
+
+
+a.datas = [entry for entry in a.datas if _keep_payload(entry)]
+a.binaries = [entry for entry in a.binaries if _keep_payload(entry)]
+
 pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
 
 exe = EXE(
@@ -73,5 +104,6 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    version='version_info.txt',
     icon='Assets/Icons/zzzlogo.ico',
 )

@@ -14,7 +14,12 @@ All backups are stored in:
                     session.json           <- metadata + original paths
                     charA.txt              <- INI backed up as .txt
                     charB.txt
-            (.buf) Backup\\
+        Buffer Stride Updater\\
+            (.ini) Caches\\
+                2026-04-15_10-12-58\\
+                    session.json
+                    charA.txt
+            (.buf) Buffer Backup\\
                 2026-04-15_10-12-58\\
                     session.json
                     charA.buf
@@ -33,6 +38,10 @@ This module is completely independent from the checkbox-based user-visible
 backup system. It always runs silently in the background whenever files are
 actually modified by any of the three tools.
 
+The Hash section used to keep a "(.buf) Backup" history too. That folder is no
+longer registered, so older Hash BUF sessions stay on disk but are not listed;
+buffer files are rolled back from the Buffer Stride Updater history instead.
+
 GUI integration points (zzz-mod-fixer-gui.py):
 
   1. Import via importlib at application startup (same pattern as other tools).
@@ -47,10 +56,10 @@ GUI integration points (zzz-mod-fixer-gui.py):
   4. In each tool worker, AFTER tool finishes:
          rollback.finalize_session(session_ctx)
 
-  5. Rolling Back UI - populate session cards (panel kiri):
+  5. Rolling Back UI - populate session cards (left panel):
          sessions = rollback.list_sessions(section, file_type)
 
-  6. Rolling Back UI - populate file rows (panel kanan, after Sync click):
+  6. Rolling Back UI - populate file rows (right panel, after Sync click):
          files = rollback.load_session_files(session_dir)
 
   7. Rolling Back UI - button actions:
@@ -58,6 +67,12 @@ GUI integration points (zzz-mod-fixer-gui.py):
          rollback.delete_file(session_dir, file_entry)
          rollback.restore_all(session_dir)
          rollback.delete_all(session_dir)
+
+  8. Retention - automatic, 30 days: finalize_session() prunes every section once a
+     run has saved new history, so old sessions disappear without a button.
+
+  9. One-time tidy-up at GUI startup - legacy Hash BUF history folder:
+         rollback.remove_legacy_hash_buf_backup()
 """
 
 import os
@@ -74,9 +89,21 @@ from pathlib import Path
 BASE_CACHE_FOLDER = "Hash_ZZZ_Caches"
 SESSION_MANIFEST  = "session.json"
 
+# Format version of session.json. Bump this whenever the manifest layout
+# changes, so readers can migrate instead of silently misreading it.
+# Sessions written before this key existed are version 1 (same layout).
+CACHE_SCHEMA_VERSION = 1
+
+# Retention: history older than this many days is removed automatically. The clock
+# starts with the first run of this build that saves history (finalize_session()), so
+# nothing is deleted while the tool sits unused.
+MAX_SESSION_AGE_DAYS = 30
+
 # File types supported by each sidebar section
 SECTION_FILE_TYPES = {
-    "Hash Character Mods Updater": ["ini", "buf"],
+    # The hash flow writes INI only; BUF work belongs to Buffer Stride Updater.
+    "Hash Character Mods Updater": ["ini"],
+    "Buffer Stride Updater":       ["ini", "buf"],
     "Jane Doe Remapper":           ["buf"],
     "Dialyn Remapper":             ["buf"],
 }
@@ -85,7 +112,15 @@ SECTION_FILE_TYPES = {
 TYPE_SUBFOLDERS = {
     "Hash Character Mods Updater": {
         "ini": "(.ini) Caches",
-        "buf": "(.buf) Backup",
+        # The old "(.buf) Backup" folder is intentionally not registered: sessions
+        # written before the split stay on disk, but the Hash tab no longer lists
+        # them; buffer history belongs to "Buffer Stride Updater".
+    },
+    # Agenda 4: the buffer flow keeps its own history, so a buffer repair never mixes
+    # with a hash run in the Rolling Back list.
+    "Buffer Stride Updater": {
+        "ini": "(.ini) Caches",
+        "buf": "(.buf) Buffer Backup",
     },
     "Jane Doe Remapper": {
         "buf": "(.buf) JaneDoe Backup",
@@ -94,6 +129,27 @@ TYPE_SUBFOLDERS = {
         "buf": "(.buf) Dialyn Backup",
     },
 }
+
+# Folder the Hash section used for BUF history before buffer work moved to
+# Buffer Stride Updater. Nothing reads it today; remove_legacy_hash_buf_backup()
+# deletes it once, including any history it still holds.
+LEGACY_HASH_BUF_FOLDER = "(.buf) Backup"
+
+
+# Legacy section names that own cache folders from older builds.
+# READ-ONLY: list_sessions() falls back to these folders when the current name
+# has no sessions. Nothing is renamed, moved or deleted, so a stale alias is
+# harmless (it simply returns nothing).
+#
+# Audited 2026-11-26 against the real cache and the oldest bundled tool copies
+# (v2.3.0, v2.4.0): %LOCALAPPDATA%\Hash_ZZZ_Caches holds exactly the current
+# names ("Hash Character Mods Updater", "Jane Doe Remapper"; "Dialyn Remapper"
+# has no folder yet), and both old copies use those same names and subfolders.
+# No legacy name is known to exist, so the map stays empty: an invented alias
+# would only make list_sessions() look in a folder that never existed. When a
+# real old folder name shows up, add one line per section, e.g.
+#     "Jane Doe Remapper": ("Jane Doe Remap",),
+SECTION_ALIASES = {}
 
 
 # -----------------------------------------------------------------------------
@@ -143,6 +199,34 @@ def get_supported_types(section):
     return SECTION_FILE_TYPES.get(section, [])
 
 
+def remove_legacy_hash_buf_backup():
+    """
+    Deletes the `(.buf) Backup` folder the Hash section used before the split,
+    including the BUF history it still holds.
+
+    Only `<cache>/Hash Character Mods Updater/(.buf) Backup` is considered. Since buffer
+    work moved to Buffer Stride Updater the Hash tab no longer lists that folder, so its
+    sessions cannot be synced or restored any more; keeping them only wastes space. The
+    folder is never recreated, so this happens at most once per machine. Nothing outside
+    that exact path is touched - the INI history, the Buffer/Stride history, the Data/ZZMI
+    backups and the manual backup folders chosen in each sidebar tab are not its business.
+
+    Returns:
+        True when the folder was removed, False otherwise.
+    """
+    try:
+        legacy = get_base_cache_dir() / "Hash Character Mods Updater" / LEGACY_HASH_BUF_FOLDER
+    except EnvironmentError:
+        return False
+    if not legacy.is_dir():
+        return False
+    try:
+        shutil.rmtree(str(legacy))
+    except OSError:
+        return False
+    return True
+
+
 def is_available():
     """
     Returns True if the rollback system can locate its cache directory.
@@ -186,6 +270,9 @@ def begin_session(section):
         }
     }
     """
+    # session_id has one-second resolution; if that session folder already
+    # exists it gets a "_2", "_3", ... suffix, so two runs started within the
+    # same second never share (and overwrite) one folder.
     now        = datetime.datetime.now()
     session_id = now.strftime("%Y-%m-%d_%H-%M-%S")
     timestamp  = int(now.timestamp())
@@ -199,11 +286,24 @@ def begin_session(section):
         "types":      {},
     }
 
-    for ft in get_supported_types(section):
-        type_dir    = get_type_dir(section, ft)
-        session_dir = type_dir / session_id
+    supported_types = list(get_supported_types(section))
+    type_dirs       = {ft: get_type_dir(section, ft) for ft in supported_types}
+
+    # Two runs can start inside the same second (a double click, or a second
+    # GUI instance). Reusing the folder would overwrite the first run's
+    # session.json, leaving its backups on disk but absent from the history
+    # list: impossible to Sync or Restore, and only wasting space. Give the
+    # newcomer the first free suffix instead: _2, _3, ...
+    base_id = session_id
+    suffix  = 1
+    while any((type_dirs[ft] / session_id).exists() for ft in supported_types):
+        suffix += 1
+        session_id = f"{base_id}_{suffix}"
+
+    ctx["session_id"] = session_id
+    for ft in supported_types:
         ctx["types"][ft] = {
-            "session_dir": session_dir,
+            "session_dir": type_dirs[ft] / session_id,
             "files":       [],
         }
 
@@ -331,6 +431,7 @@ def finalize_session(session_ctx):
             continue
 
         manifest = {
+            "cache_version": CACHE_SCHEMA_VERSION,
             "session_id": session_ctx["session_id"],
             "timestamp":  session_ctx["timestamp"],
             "datetime":   session_ctx["datetime"],
@@ -350,6 +451,12 @@ def finalize_session(session_ctx):
         except Exception as e:
             summary[ft] = 0
 
+    # Retention: a run that saved history also drops expired history, so the 30-day
+    # window starts with the first run of this build and stays enforced with no button
+    # and no background timer. A run that saved nothing prunes nothing.
+    if any(summary.values()):
+        prune_all_sessions()
+
     return summary
 
 
@@ -363,6 +470,7 @@ def list_sessions(section, file_type):
 
     Each entry in the returned list:
     {
+        "cache_version": 1,
         "session_id":  "2026-04-15_10-12-58",
         "timestamp":   1745310778,
         "datetime":    "2026-04-15 10:12:58",
@@ -373,6 +481,10 @@ def list_sessions(section, file_type):
     }
 
     A folder without a readable session.json is silently skipped.
+    cache_version is reported as 1 for sessions written before the key
+    existed, so old and new sessions can be read side by side.
+    Legacy folder names from SECTION_ALIASES are read as a fallback when the
+    current folder name has no sessions (read-only, nothing is renamed).
     Returns [] if the type directory does not exist or has no valid sessions.
     """
     try:
@@ -380,9 +492,23 @@ def list_sessions(section, file_type):
     except ValueError:
         return []
 
-    if not type_dir.exists():
-        return []
+    # Current folder name first; legacy names only when it has no sessions.
+    # The fallback only reads, so a stale alias cannot disturb anything.
+    for name in (section,) + tuple(SECTION_ALIASES.get(section, ())):
+        folder = type_dir if name == section else get_base_cache_dir() / name / type_dir.name
+        if not folder.is_dir():
+            continue
+        found = _read_sessions(folder, section, file_type)
+        if found:
+            return found
+    return []
 
+
+def _read_sessions(type_dir, section, file_type):
+    """
+    Reads every valid session inside one type directory, newest first.
+    Folders without a readable session.json are silently skipped.
+    """
     sessions = []
     for item in type_dir.iterdir():
         if not item.is_dir():
@@ -394,6 +520,7 @@ def list_sessions(section, file_type):
             with open(str(manifest_path), "r", encoding="utf-8") as f:
                 manifest = json.load(f)
             sessions.append({
+                "cache_version": manifest.get("cache_version", CACHE_SCHEMA_VERSION),
                 "session_id":  manifest.get("session_id",  item.name),
                 "timestamp":   manifest.get("timestamp",   0),
                 "datetime":    manifest.get("datetime",    item.name),
@@ -407,6 +534,98 @@ def list_sessions(section, file_type):
 
     sessions.sort(key=lambda s: s["timestamp"], reverse=True)
     return sessions
+
+
+def prune_sessions(section, file_type, max_age_days=MAX_SESSION_AGE_DAYS):
+    """
+    Deletes sessions older than `max_age_days` for one section + file type.
+
+    The retention window is 30 days: a session saved more than a month ago is
+    removed, so the history never grows without bound and no button is needed.
+    finalize_session() calls this (through prune_all_sessions()) only after a run that
+    actually saved history, so a cache left alone keeps its history until next use.
+
+    Safety rules, deliberately conservative:
+      - Age comes from session.json ("timestamp"), never from the folder name or the
+        file times, so copying or touching the cache cannot make history look newer.
+      - A folder whose session.json is missing, unreadable or carries no usable
+        timestamp is never deleted: it may still be salvageable, so it is only
+        reported.
+      - Only the current section folder is pruned. Legacy folders listed in
+        SECTION_ALIASES are read-only and stay untouched.
+      - Failing to remove one folder is reported, not raised, so the remaining
+        folders are still processed.
+
+    Returns:
+        {
+          "kept":    int,            sessions still on disk
+          "deleted": [session_id],   removed
+          "skipped": [folder_name],  no readable manifest / no usable timestamp
+          "failed":  [folder_name],  could not be removed
+        }
+    """
+    empty = {"kept": 0, "deleted": [], "skipped": [], "failed": []}
+    try:
+        max_age_days = int(max_age_days)
+    except (TypeError, ValueError):
+        max_age_days = MAX_SESSION_AGE_DAYS
+    # A nonsense limit must never wipe the history: fall back to 30 days.
+    if max_age_days <= 0:
+        max_age_days = MAX_SESSION_AGE_DAYS
+    cutoff = datetime.datetime.now().timestamp() - max_age_days * 86400
+
+    try:
+        type_dir = get_type_dir(section, file_type)
+    except ValueError:
+        return empty
+    if not type_dir.is_dir():
+        return empty
+
+    sessions = _read_sessions(type_dir, section, file_type)
+    readable = {s["session_dir"] for s in sessions}
+    skipped  = sorted(p.name for p in type_dir.iterdir()
+                      if p.is_dir() and p not in readable)
+
+    # Oldest first, so the reported deletions read that way. A session without a
+    # usable timestamp has no knowable age, so it is kept and only reported.
+    expired = []
+    for entry in sorted(sessions, key=lambda s: (s["timestamp"], s["session_dir"].name)):
+        stamp = entry["timestamp"]
+        if not isinstance(stamp, (int, float)) or stamp <= 0:
+            skipped.append(entry["session_dir"].name)
+            continue
+        if stamp < cutoff:
+            expired.append(entry)
+
+    deleted, failed = [], []
+    for entry in expired:
+        folder = entry["session_dir"]
+        try:
+            shutil.rmtree(str(folder))
+            deleted.append(entry["session_id"])
+        except Exception:
+            failed.append(folder.name)
+
+    return {"kept": len(sessions) - len(deleted), "deleted": deleted,
+            "skipped": sorted(skipped), "failed": failed}
+
+
+def prune_all_sessions(max_age_days=MAX_SESSION_AGE_DAYS):
+    """
+    Prunes every section + file type and returns the totals.
+
+    finalize_session() calls this after a run that saved history, so one run brings the
+    whole cache back inside the retention window instead of only the section that was
+    used. Returns {"deleted": int, "skipped": int, "failed": int}.
+    """
+    totals = {"deleted": 0, "skipped": 0, "failed": 0}
+    for section, file_types in SECTION_FILE_TYPES.items():
+        for file_type in file_types:
+            outcome = prune_sessions(section, file_type, max_age_days=max_age_days)
+            totals["deleted"] += len(outcome["deleted"])
+            totals["skipped"] += len(outcome["skipped"])
+            totals["failed"] += len(outcome["failed"])
+    return totals
 
 
 def load_session_files(session_dir):

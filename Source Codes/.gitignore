@@ -7,6 +7,10 @@ Lib/
 Scripts/
 *.cfg
 
+# Artefak build PyInstaller: dibuat ulang tiap build, bukan sumber
+build/
+dist/
+
 # Output gerbang/uji: dibuat ulang tiap run, bukan sumber
 AIWorks/_cek_semua/
 AIWorks/_merah/_kerja/

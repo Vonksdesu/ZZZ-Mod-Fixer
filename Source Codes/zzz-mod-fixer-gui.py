@@ -27,11 +27,23 @@ else:
 
 _ICON_CACHE_DIR = _BASE_DIR / "Assets" / "Icons"
 
-APP_VERSION     = "v2.3.0"
+APP_VERSION     = "v2.4.0"
 _GITHUB_REPO    = "Vonksdesu/ZZZ-Mod-Fixer"
 _GITHUB_API_URL = f"https://api.github.com/repos/{_GITHUB_REPO}/releases/latest"
 _GITHUB_REL_URL = f"https://github.com/{_GITHUB_REPO}/releases/latest"
 _TAG_PREFIX     = "zzz-mod-fixer-"   # tag format: zzz-mod-fixer-v2.0.0
+
+# Canonical section keys — FROZEN. They name the rollback cache folders
+# (%LOCALAPPDATA%\Hash_ZZZ_Caches\<key>\...) and the keys in config.json, so
+# they must never change. Only the text shown in the sidebar / SECTION tab bar
+# is customisable, via Config/config.json -> "section_labels".
+_SECTION_KEYS = ("Hash Character Mods Updater", "Buffer Stride Updater", "Jane Doe Remapper", "Dialyn Remapper")
+_DEFAULT_SECTION_LABELS = {
+    "Hash Character Mods Updater": "Hash Character Mods Updater",
+    "Buffer Stride Updater":       "Buffer/Stride Updater",
+    "Jane Doe Remapper":           "Jane Doe Remapper",
+    "Dialyn Remapper":             "Dialyn Remapper",
+}
 _FOLDER_ICON_PATH = _ICON_CACHE_DIR / "folder.png"
 _REFRESH_ICON_PATH = _ICON_CACHE_DIR / "refresh.png"
 
@@ -103,6 +115,14 @@ class _GuiStdout:
             or "already checked/processed" in normalized
         ):
             return True
+        # Suppress the character-module loader diagnostics. They describe the tool's own
+        # startup (one line per module plus raw collision sets), not the mod being fixed,
+        # and they only reach this tab when the preloaded module is not ready yet.
+        if (normalized.startswith(("loading ", "[v] loaded ",
+                                   "[v] indexed section checks attached",
+                                   "[v] variant-skin hashes follow"))
+                or "has hash collisions:" in normalized):
+            return True
         return False
 
 
@@ -171,6 +191,7 @@ class ZZZModFixerGUI(tk.Tk):
         # ─────────────────────────────────────────────────────────────────────
         self._path_placeholders = {
             "Hash Character Mods Updater": "Drive:\\...\\ZZMI\\Mods",
+            "Buffer Stride Updater": "Drive:\\...\\ZZMI\\Mods",
             "Jane Doe Remapper": "Drive:\\...\\ZZMI\\Mods\\(Your_JaneDoe_Folder_Mod)",
             "Dialyn Remapper": "Drive:\\...\\ZZMI\\Mods\\(Your_Dialyn_Folder_Mod)",
             "Rolling Back": "",
@@ -178,6 +199,7 @@ class ZZZModFixerGUI(tk.Tk):
         }
         self._mod_paths = {
             "Hash Character Mods Updater": "",
+            "Buffer Stride Updater": "",
             "Jane Doe Remapper": "",
             "Dialyn Remapper": "",
             "Rolling Back": "",
@@ -190,6 +212,11 @@ class ZZZModFixerGUI(tk.Tk):
         self._bind_sidebar_hover()
         self._apply_path_placeholder()
         self._rollback = self._load_rollback_module()
+        # One-time tidy-up: the Hash tab's `(.buf) Backup` history folder from before
+        # the split. The Rollback tab no longer lists it, so its sessions cannot be
+        # restored any more; the helper never raises and is a no-op once it is gone.
+        if self._rollback and self._rollback.remove_legacy_hash_buf_backup():
+            self._log("Rolling Back: removed the old Hash (.buf) Backup history folder.")
         # Preload zzz-mod-fixer.py in background so first button click is instant
         threading.Thread(target=self._preload_fixer_module, daemon=True).start()
 
@@ -359,13 +386,21 @@ class ZZZModFixerGUI(tk.Tk):
     def _load_config(self):
         default_data = {
             "active_section": "Hash Character Mods Updater",
+            "section_labels": dict(_DEFAULT_SECTION_LABELS),
             "mod_paths": {
                 "Hash Character Mods Updater": {
                     "frame_hash_updater_path": "",
                     "ini_backup_folder": "",
                     "ini_checkbox_status": False,
+                },
+                "Buffer Stride Updater": {
+                    "frame_buffer_stride_updater_path": "",
+                    "ini_backup_folder": "",
+                    "ini_checkbox_status": False,
                     "buf_backup_folder": "",
                     "buf_checkbox_status": False,
+                    "fix_stride": True,
+                    "fix_buffer": True,
                 },
                 "Jane Doe Remapper": {
                     "frame_janedoe_remapper_path": "",
@@ -377,8 +412,8 @@ class ZZZModFixerGUI(tk.Tk):
                     "buf_backup_folder": "",
                     "buf_checkbox_status": False,
                 },
-                "Rolling Back": {},
                 "Guides": {},
+                "Rolling Back": {},
             },
         }
         try:
@@ -403,12 +438,39 @@ class ZZZModFixerGUI(tk.Tk):
                     stale_keys = [k for k in data["mod_paths"] if k not in default_data["mod_paths"]]
                     for k in stale_keys:
                         del data["mod_paths"][k]
+                    # Keep the file order in step with the sidebar (Hash, Buffer/Stride, Jane,
+                    # Dialyn, Guides, Rolling Back): a migrated section used to be appended last.
+                    data["mod_paths"] = {k: data["mod_paths"][k]
+                                         for k in default_data["mod_paths"]}
                 merged = {**default_data, **data}
                 self._config = merged
+                self._normalize_section_labels()
                 return
         except Exception:
             pass
         self._config = default_data
+        self._normalize_section_labels()
+
+    def _normalize_section_labels(self):
+        """Keep section_labels to the frozen keys; blank/duplicate values fall back."""
+        raw = self._config.get("section_labels")
+        labels, dipakai = {}, set()
+        for key in _SECTION_KEYS:
+            value = raw.get(key) if isinstance(raw, dict) else None
+            label = value.strip() if isinstance(value, str) and value.strip() else _DEFAULT_SECTION_LABELS[key]
+            if label in dipakai:
+                label = _DEFAULT_SECTION_LABELS[key]
+            dipakai.add(label)
+            labels[key] = label
+        self._config["section_labels"] = labels
+
+    def _section_label(self, key):
+        """Display text for a frozen section key (see _DEFAULT_SECTION_LABELS)."""
+        labels = self._config.get("section_labels")
+        value = labels.get(key) if isinstance(labels, dict) else None
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        return _DEFAULT_SECTION_LABELS.get(key, key)
 
     def _save_config(self):
         try:
@@ -426,6 +488,7 @@ class ZZZModFixerGUI(tk.Tk):
         mod_paths_cfg = self._config.get("mod_paths", {})
         self._mod_paths = {
             "Hash Character Mods Updater": mod_paths_cfg.get("Hash Character Mods Updater", {}).get("frame_hash_updater_path", ""),
+            "Buffer Stride Updater": mod_paths_cfg.get("Buffer Stride Updater", {}).get("frame_buffer_stride_updater_path", ""),
             "Jane Doe Remapper": mod_paths_cfg.get("Jane Doe Remapper", {}).get("frame_janedoe_remapper_path", ""),
             "Dialyn Remapper": mod_paths_cfg.get("Dialyn Remapper", {}).get("frame_dialyn_remapper_path", ""),
             "Rolling Back": mod_paths_cfg.get("Rolling Back", {}).get("frame_rollback_path", ""),
@@ -434,28 +497,46 @@ class ZZZModFixerGUI(tk.Tk):
         hash_cfg = mod_paths_cfg.get("Hash Character Mods Updater", {})
         janedoe_remapper_cfg = mod_paths_cfg.get("Jane Doe Remapper", {})
         dialyn_remapper_cfg = mod_paths_cfg.get("Dialyn Remapper", {})
+        buffer_stride_cfg = mod_paths_cfg.get("Buffer Stride Updater", {})
         section_cfg = mod_paths_cfg.get(current_section, {})
-        self.mod_path = tk.StringVar(value=section_cfg.get("frame_hash_updater_path" if current_section == "Hash Character Mods Updater" else "frame_janedoe_remapper_path" if current_section == "Jane Doe Remapper" else "frame_dialyn_remapper_path" if current_section == "Dialyn Remapper" else "", ""))
+        _path_keys = {
+            "Hash Character Mods Updater": "frame_hash_updater_path",
+            "Buffer Stride Updater":       "frame_buffer_stride_updater_path",
+            "Jane Doe Remapper":           "frame_janedoe_remapper_path",
+            "Dialyn Remapper":             "frame_dialyn_remapper_path",
+        }
+        self.mod_path = tk.StringVar(value=section_cfg.get(_path_keys.get(current_section, ""), ""))
         # Hash Character Mods Updater exclusive vars
         self.ini_backup_folder = tk.StringVar(value=hash_cfg.get("ini_backup_folder", ""))
         self.ini_checkbox_status = tk.BooleanVar(value=bool(hash_cfg.get("ini_checkbox_status", False)))
-        self.buf_backup_folder = tk.StringVar(value=hash_cfg.get("buf_backup_folder", ""))
-        self.buf_checkbox_status = tk.BooleanVar(value=bool(hash_cfg.get("buf_checkbox_status", False)))
+        # Hash edits only `.ini` files, so the panel has no BUF backup state; the
+        # Buffer/Stride panel below owns the BUF checkbox.
         # Remapper exclusive vars
         self.jane_remapper_buf_backup_folder = tk.StringVar(value=janedoe_remapper_cfg.get("buf_backup_folder", ""))
         self.jane_remapper_buf_checkbox_status = tk.BooleanVar(value=bool(janedoe_remapper_cfg.get("buf_checkbox_status", False)))
         self.dialyn_remapper_buf_backup_folder = tk.StringVar(value=dialyn_remapper_cfg.get("buf_backup_folder", ""))
         self.dialyn_remapper_buf_checkbox_status = tk.BooleanVar(value=bool(dialyn_remapper_cfg.get("buf_checkbox_status", False)))
+        # Buffer/Stride Updater (Agenda 4): both backup checkboxes start off, per the plan.
+        self.buffer_ini_backup_folder = tk.StringVar(value=buffer_stride_cfg.get("ini_backup_folder", ""))
+        self.buffer_ini_checkbox_status = tk.BooleanVar(value=bool(buffer_stride_cfg.get("ini_checkbox_status", False)))
+        self.buffer_buf_backup_folder = tk.StringVar(value=buffer_stride_cfg.get("buf_backup_folder", ""))
+        self.buffer_buf_checkbox_status = tk.BooleanVar(value=bool(buffer_stride_cfg.get("buf_checkbox_status", False)))
+        # Fix selection: both start on, which is the behaviour from before the split.
+        self.buffer_fix_stride = tk.BooleanVar(value=bool(buffer_stride_cfg.get("fix_stride", True)))
+        self.buffer_fix_buffer = tk.BooleanVar(value=bool(buffer_stride_cfg.get("fix_buffer", True)))
         self.status_var = tk.StringVar(value="Active")
         self.progress_var = tk.DoubleVar(value=0.0)
         self.active_section_var = tk.StringVar(value="")
 
         self.ini_backup_folder.trace_add("write", lambda *args: self._on_setting_changed())
-        self.buf_backup_folder.trace_add("write", lambda *args: self._on_setting_changed())
         self.jane_remapper_buf_backup_folder.trace_add("write", lambda *args: self._on_setting_changed())
         self.jane_remapper_buf_checkbox_status.trace_add("write", lambda *args: self._on_setting_changed())
         self.dialyn_remapper_buf_backup_folder.trace_add("write", lambda *args: self._on_setting_changed())
         self.dialyn_remapper_buf_checkbox_status.trace_add("write", lambda *args: self._on_setting_changed())
+        self.buffer_ini_backup_folder.trace_add("write", lambda *args: self._on_setting_changed())
+        self.buffer_buf_backup_folder.trace_add("write", lambda *args: self._on_setting_changed())
+        self.buffer_fix_stride.trace_add("write", lambda *args: self._on_setting_changed())
+        self.buffer_fix_buffer.trace_add("write", lambda *args: self._on_setting_changed())
 
     def _init_layout(self):
         self.columnconfigure(0, weight=0)
@@ -525,6 +606,7 @@ class ZZZModFixerGUI(tk.Tk):
                 "header": "MAIN",
                 "items": [
                     ("Hash Character Mods Updater", "Updating All Mods Hashes"),
+                    ("Buffer Stride Updater", "Updating a character buffer and stride"),
                     ("Jane Doe Remapper", "Remapping Jane Doe Blend Indices"),
                     ("Dialyn Remapper", "Remapping Dialyn Blend Indices"),
                 ],
@@ -561,7 +643,8 @@ class ZZZModFixerGUI(tk.Tk):
             current_row += 1
 
             for item_data in group["items"]:
-                title      = item_data[0]
+                title      = item_data[0]          # canonical key — never displayed as-is
+                title_lbl  = self._section_label(title)   # editable display text
                 desc       = item_data[1]
                 wrap       = item_data[2] if len(item_data) > 2 else 0
                 idx        = len(self.sidebar_items)
@@ -585,7 +668,7 @@ class ZZZModFixerGUI(tk.Tk):
                 text_frame.grid(row=0, column=1, sticky="nsew", padx=(0, 12), pady=8)
 
                 title_label = tk.Label(
-                    text_frame, text=title,
+                    text_frame, text=title_lbl,
                     bg=self._sidebar_bg, fg=self._fg,
                     font=("Segoe UI", 9, "bold"), anchor="w",
                 )
@@ -740,70 +823,80 @@ class ZZZModFixerGUI(tk.Tk):
         self._main_sep = sep
 
         self._build_hash_updater_content(left, right)
+        self._build_buffer_stride_content(left, right)
         self._build_jane_doe_remapper_content(left, right)
         self._build_dialyn_remapper_content(left, right)
         self._build_rollback_content(left, right)
         self._build_guides_content(left, right)
 
-    def _build_hash_updater_content(self, left_parent, right_parent):
+    def _build_backup_panel(self, left_parent, right_parent, section, prefix, buttons,
+                            fix_rows=None, backup_kinds=("ini", "buf")):
+        """
+        The one backup panel behind both Hash and Buffer/Stride.
+
+        The two sections differ only in their state and their buttons: `prefix` names both
+        halves of that state (`""` reads `ini_checkbox_status` / `ini_backup_folder`,
+        `"buffer_"` reads `buffer_ini_checkbox_status` / ...) and is also the kind prefix the
+        folder/refresh icons pass to `_browse_backup_folder`. `fix_rows` adds optional
+        `(text, Var)` checkboxes above the action buttons, and `backup_kinds` which backup
+        boxes exist: Hash edits only `.ini` files, so it asks for an INI backup alone.
+        """
         left_widgets = []
+        frames = {"left_widgets": left_widgets}
+        row = 0
 
-        ini_checkbox = tk.Checkbutton(left_parent, text="Create INI Backup Folder", variable=self.ini_checkbox_status, bg="#252526", fg="#ffffff", selectcolor="#252526", activebackground="#2d2d30", activeforeground="#ffffff", highlightthickness=0, takefocus=0, relief="flat", bd=0, font=("Segoe UI", 9, "bold"), cursor="hand2", command=lambda: self._on_checkbox_clicked("Create INI Backup Folder", self.ini_checkbox_status, self._on_hash_ini_toggle))
-        self._add_checkbox_hover(ini_checkbox)
-        left_widgets.append({"widget": ini_checkbox, "options": {"row": 0, "column": 0, "sticky": "w"}})
+        def add(widget, **options):
+            left_widgets.append({"widget": widget, "options": dict({"column": 0}, **options)})
 
-        lbl = ttk.Label(left_parent, text="Path To Decided Folder To Backup INI")
-        left_widgets.append({"widget": lbl, "options": {"row": 1, "column": 0, "sticky": "w"}})
+        for kind, name in (("ini", "INI"), ("buf", "BUF")):
+            if kind not in backup_kinds:
+                continue
+            var = getattr(self, prefix + kind + "_checkbox_status")
+            folder = getattr(self, prefix + kind + "_backup_folder")
+            label = "Path To Decided Folder To Backup {}".format(name)
+            toggle = lambda v=var, k=kind: self._on_checkbox_clicked(
+                "Create {} Backup Folder".format(k.upper()), v,
+                lambda: self._apply_backup_toggle(section, k, v))
+            checkbox = tk.Checkbutton(left_parent, text="Create {} Backup Folder".format(name), variable=var, bg="#252526", fg="#ffffff", selectcolor="#252526", activebackground="#2d2d30", activeforeground="#ffffff", highlightthickness=0, takefocus=0, relief="flat", bd=0, font=("Segoe UI", 9, "bold"), cursor="hand2", command=toggle)
+            self._add_checkbox_hover(checkbox)
+            add(checkbox, row=row, sticky="w")
+            row += 1
 
-        ini_entry_wrapper = tk.Frame(left_parent, bg="#3e3e42", padx=1, pady=1)
-        ini_entry_wrapper.grid(row=2, column=0, sticky="ew", pady=(5, 30))
-        ini_entry_wrapper.columnconfigure(0, weight=1)
+            add(ttk.Label(left_parent, text=label), row=row, sticky="w")
+            row += 1
 
-        ini_entry = tk.Entry(ini_entry_wrapper, textvariable=self.ini_backup_folder, bg="#252526", fg="#f0f0f0", insertbackground="#f0f0f0", relief="flat", highlightthickness=0, readonlybackground="#252526", borderwidth=0, font=("Segoe UI", 9, "bold"))
-        ini_entry.grid(row=0, column=0, sticky="ew")
+            wrapper = tk.Frame(left_parent, bg="#3e3e42", padx=1, pady=1)
+            wrapper.columnconfigure(0, weight=1)
+            entry = tk.Entry(wrapper, textvariable=folder, bg="#252526", fg="#f0f0f0", insertbackground="#f0f0f0", relief="flat", highlightthickness=0, readonlybackground="#252526", borderwidth=0, font=("Segoe UI", 9, "bold"))
+            entry.grid(row=0, column=0, sticky="ew")
+            icon_frame = tk.Frame(wrapper, bg="#252526")
+            icon_frame.grid(row=0, column=1, sticky="ns")
+            folder_icon = self._create_folder_icon_canvas(icon_frame, lambda k=prefix + kind: self._browse_backup_folder(k), tooltip="Browse {} Backup Folder".format(name))
+            folder_icon.pack(side="left", padx=(3, 1))
+            refresh_icon = self._create_refresh_icon_canvas(icon_frame, lambda k=prefix + kind: self._refresh_backup_folder(k), tooltip="Refresh {} Backup Folder".format(name))
+            refresh_icon.pack(side="left", padx=(1, 3))
+            add(wrapper, row=row, sticky="ew", pady=(5, 30) if kind == "ini" else (4, 10))
+            row += 1
 
-        ini_icon_frame = tk.Frame(ini_entry_wrapper, bg="#252526")
-        ini_icon_frame.grid(row=0, column=1, sticky="ns")
+            frames["{}_entry".format(kind)] = entry
+            frames["{}_icons".format(kind)] = {"folder": folder_icon, "refresh": refresh_icon,
+                                              "frame": icon_frame}
 
-        ini_folder_icon = self._create_folder_icon_canvas(ini_icon_frame, lambda: self._browse_backup_folder("ini"), tooltip="Browse INI Backup Folder")
-        ini_folder_icon.pack(side="left", padx=(3, 1))
+        for index, (text, var) in enumerate(fix_rows or ()):
+            checkbox = tk.Checkbutton(left_parent, text=text, variable=var, bg="#252526", fg="#ffffff", selectcolor="#252526", activebackground="#2d2d30", activeforeground="#ffffff", highlightthickness=0, takefocus=0, relief="flat", bd=0, font=("Segoe UI", 9, "bold"), cursor="hand2", command=lambda t=text, v=var: self._on_checkbox_clicked(t, v))
+            self._add_checkbox_hover(checkbox)
+            add(checkbox, row=row, sticky="w", pady=(14, 0) if index == 0 else (4, 0))
+            row += 1
 
-        ini_refresh_icon = self._create_refresh_icon_canvas(ini_icon_frame, lambda: self._refresh_backup_folder("ini"), tooltip="Refresh INI Backup Folder")
-        ini_refresh_icon.pack(side="left", padx=(1, 3))
-
-        left_widgets.append({"widget": ini_entry_wrapper, "options": {"row": 2, "column": 0, "sticky": "ew", "pady": (5, 30)}})
-
-        buf_checkbox = tk.Checkbutton(left_parent, text="Create BUF Backup Folder", variable=self.buf_checkbox_status, bg="#252526", fg="#ffffff", selectcolor="#252526", activebackground="#2d2d30", activeforeground="#ffffff", highlightthickness=0, takefocus=0, relief="flat", bd=0, font=("Segoe UI", 9, "bold"), cursor="hand2", command=lambda: self._on_checkbox_clicked("Create BUF Backup Folder", self.buf_checkbox_status, self._on_hash_buf_toggle))
-        self._add_checkbox_hover(buf_checkbox)
-        left_widgets.append({"widget": buf_checkbox, "options": {"row": 3, "column": 0, "sticky": "w"}})
-
-        lb2 = ttk.Label(left_parent, text="Path To Decided Folder To Backup BUF")
-        left_widgets.append({"widget": lb2, "options": {"row": 4, "column": 0, "sticky": "w"}})
-
-        buf_entry_wrapper = tk.Frame(left_parent, bg="#3e3e42", padx=1, pady=1)
-        buf_entry_wrapper.grid(row=5, column=0, sticky="ew", pady=(4, 10))
-        buf_entry_wrapper.columnconfigure(0, weight=1)
-
-        buf_entry = tk.Entry(buf_entry_wrapper, textvariable=self.buf_backup_folder, bg="#252526", fg="#f0f0f0", insertbackground="#f0f0f0", relief="flat", highlightthickness=0, readonlybackground="#252526", borderwidth=0, font=("Segoe UI", 9, "bold"))
-        buf_entry.grid(row=0, column=0, sticky="ew")
-
-        buf_icon_frame = tk.Frame(buf_entry_wrapper, bg="#252526")
-        buf_icon_frame.grid(row=0, column=1, sticky="ns")
-
-        buf_folder_icon = self._create_folder_icon_canvas(buf_icon_frame, lambda: self._browse_backup_folder("buf"), tooltip="Browse BUF Backup Folder")
-        buf_folder_icon.pack(side="left", padx=(3, 1))
-
-        buf_refresh_icon = self._create_refresh_icon_canvas(buf_icon_frame, lambda: self._refresh_backup_folder("buf"), tooltip="Refresh BUF Backup Folder")
-        buf_refresh_icon.pack(side="left", padx=(1, 3))
-
-        left_widgets.append({"widget": buf_entry_wrapper, "options": {"row": 5, "column": 0, "sticky": "ew", "pady": (4, 10)}})
-
-        btn = ttk.Button(left_parent, text="Update Hashes", style="Accent.TButton", cursor="hand2", command=self._run_update_hashes)
-        left_widgets.append({"widget": btn, "options": {"row": 6, "column": 0, "sticky": "ew", "pady": (16, 4)}})
-        self._action_buttons.append(btn)
+        for index, (text, command) in enumerate(buttons):
+            button = ttk.Button(left_parent, text=text, style="Accent.TButton", cursor="hand2",
+                                command=command)
+            add(button, row=row, sticky="ew", pady=(16, 4) if index == 0 else (4, 4))
+            row += 1
+            self._action_buttons.append(button)
 
         clear_btn = ttk.Button(left_parent, text="Clear CLI", style="Accent.TButton", cursor="hand2", command=self._clear_cli_action)
-        left_widgets.append({"widget": clear_btn, "options": {"row": 7, "column": 0, "sticky": "ew", "pady": (4, 4)}})
+        add(clear_btn, row=row, sticky="ew", pady=(4, 4))
         self._action_buttons.append(clear_btn)
 
         info = ttk.Frame(right_parent)
@@ -815,34 +908,39 @@ class ZZZModFixerGUI(tk.Tk):
         cli_frame = tk.Frame(info, bg="#0c0c0c")
         cli_frame.grid(row=1, column=0, sticky="nsew")
         cli_frame.columnconfigure(0, weight=1)
-        cli_frame.columnconfigure(1, minsize=17)   # pre-allocate scrollbar column → no layout shift
+        cli_frame.columnconfigure(1, minsize=17)   # pre-allocate scrollbar column -> no layout shift
         cli_frame.rowconfigure(0, weight=1)
 
-        self.hash_cli_output = tk.Text(cli_frame, bg="#0c0c0c", fg="#e6e6e6", insertbackground="#e6e6e6", relief="flat", wrap="word", font=("Consolas", 9), exportselection=True)
-        self.hash_cli_output.grid(row=0, column=0, sticky="nsew")
-        self.hash_cli_output.config(state="disabled")
-        self.hash_cli_output.bind("<<Paste>>", lambda e: "break")
+        cli_output = tk.Text(cli_frame, bg="#0c0c0c", fg="#e6e6e6", insertbackground="#e6e6e6", relief="flat", wrap="word", font=("Consolas", 9), exportselection=True)
+        cli_output.grid(row=0, column=0, sticky="nsew")
+        cli_output.config(state="disabled")
+        cli_output.bind("<<Paste>>", lambda e: "break")
 
-        cli_scroll = ttk.Scrollbar(cli_frame, orient="vertical", command=self.hash_cli_output.yview)
+        cli_scroll = ttk.Scrollbar(cli_frame, orient="vertical", command=cli_output.yview)
         cli_scroll.grid(row=0, column=1, sticky="nsew")
-        self.hash_cli_output.configure(yscrollcommand=cli_scroll.set)
+        cli_output.configure(yscrollcommand=cli_scroll.set)
         cli_scroll.grid_remove()
-        self._setup_jump_scroll(cli_scroll, self.hash_cli_output)
-        self._cli_scroll = cli_scroll
+        self._setup_jump_scroll(cli_scroll, cli_output)
 
-        self._section_frames["Hash Character Mods Updater"] = {
-            "left_widgets": left_widgets,
-            "right": info,
-            "ini_entry": ini_entry,
-            "buf_entry": buf_entry,
-            "ini_icons": {"folder": ini_folder_icon, "refresh": ini_refresh_icon, "frame": ini_icon_frame},
-            "buf_icons": {"folder": buf_folder_icon, "refresh": buf_refresh_icon, "frame": buf_icon_frame},
-            "hash_cli_output": self.hash_cli_output,
-            "_cli_scroll": cli_scroll,
-        }
+        frames.update({"right": info, "hash_cli_output": cli_output, "_cli_scroll": cli_scroll})
+        self._section_frames[section] = frames
 
-        self._on_hash_ini_toggle()
-        self._on_hash_buf_toggle()
+        for kind in backup_kinds:
+            self._apply_backup_toggle(section, kind,
+                                      getattr(self, prefix + kind + "_checkbox_status"))
+
+    def _build_hash_updater_content(self, left_parent, right_parent):
+        self._build_backup_panel(left_parent, right_parent, "Hash Character Mods Updater", "",
+                                 [("Update Hashes", self._run_update_hashes)],
+                                 backup_kinds=("ini",))
+
+    def _build_buffer_stride_content(self, left_parent, right_parent):
+        self._build_backup_panel(
+            left_parent, right_parent, "Buffer Stride Updater", "buffer_",
+            [("Update Now", self._run_buffer_stride)],
+            fix_rows=[("Fix Stride", self.buffer_fix_stride),
+                      ("Fix Buffers", self.buffer_fix_buffer)],
+        )
 
     def _build_jane_doe_remapper_content(self, left_parent, right_parent):
         left_widgets = []
@@ -1024,9 +1122,10 @@ class ZZZModFixerGUI(tk.Tk):
 
         self._rb_active_tab = "Hash Character Mods Updater"
         self._rb_tab_btns   = {}
-        for sec in ["Hash Character Mods Updater", "Jane Doe Remapper", "Dialyn Remapper"]:
+        for sec in ["Hash Character Mods Updater", "Buffer Stride Updater",
+                    "Jane Doe Remapper", "Dialyn Remapper"]:
             btn = tk.Button(
-                rb_topbar, text=sec,
+                rb_topbar, text=self._section_label(sec),
                 bg="#3c3c3c", fg="#cccccc",
                 activebackground=self._accent, activeforeground="#ffffff",
                 relief="flat", bd=0,
@@ -1224,6 +1323,7 @@ class ZZZModFixerGUI(tk.Tk):
         self._rb_ini_sec_lbl      = ini_section_label
         self._rb_ini_lb_wrap      = ini_wrap
         self._rb_buf_sec_lbl      = buf_section_label
+        self._rb_buf_lb_wrap      = buf_wrap
         # Centered empty-state placeholders
         self._rb_ini_placeholder  = ini_ph
         self._rb_buf_placeholder  = buf_ph
@@ -1249,22 +1349,29 @@ class ZZZModFixerGUI(tk.Tk):
 
         # Guard: _log may not be available during __init__ layout phase
         try:
-            self._log(f"Rolling Back tab: {section}")
+            self._log(f"Rolling Back tab: {self._section_label(section)}")
         except Exception:
             pass
 
-        # Hash shows both INI + BUF; Jane Doe / Dialyn show BUF only
-        is_hash = (section == "Hash Character Mods Updater")
-        if is_hash:
+        # Hash: INI only. Buffer/Stride: INI + BUF. Jane/Dialyn: BUF only.
+        show_ini = section in ("Hash Character Mods Updater", "Buffer Stride Updater")
+        show_buf = section != "Hash Character Mods Updater"
+        if show_ini:
             self._rb_ini_sec_lbl.grid()
             self._rb_ini_lb_wrap.grid()
             self._rb_left_frame.rowconfigure(1, weight=1)
-            self._rb_buf_sec_lbl.grid(pady=(12, 4))
         else:
             self._rb_ini_sec_lbl.grid_remove()
             self._rb_ini_lb_wrap.grid_remove()
             self._rb_left_frame.rowconfigure(1, weight=0)
-            self._rb_buf_sec_lbl.grid(pady=(0, 4))
+        if show_buf:
+            self._rb_buf_sec_lbl.grid(pady=(12, 4) if show_ini else (0, 4))
+            self._rb_buf_lb_wrap.grid()
+            self._rb_left_frame.rowconfigure(3, weight=1)
+        else:
+            self._rb_buf_sec_lbl.grid_remove()
+            self._rb_buf_lb_wrap.grid_remove()
+            self._rb_left_frame.rowconfigure(3, weight=0)
 
         self._rb_refresh_history()
 
@@ -1277,32 +1384,45 @@ class ZZZModFixerGUI(tk.Tk):
 
         section = self._rb_active_tab
 
-        # INI cards (Hash section only)
-        if section == "Hash Character Mods Updater":
+        # INI cards: Hash and Buffer/Stride.
+        if section in ("Hash Character Mods Updater", "Buffer Stride Updater"):
             self._rb_populate_cards(
                 self._rb_ini_inner, self._rb_ini_canvas,
                 self._rb_ini_placeholder, section, "ini"
             )
+        else:
+            self._rb_clear_cards(
+                self._rb_ini_inner, self._rb_ini_canvas, self._rb_ini_placeholder
+            )
 
-        # BUF cards (all sections)
-        self._rb_populate_cards(
-            self._rb_buf_inner, self._rb_buf_canvas,
-            self._rb_buf_placeholder, section, "buf"
-        )
+        # BUF cards: every section except Hash (legacy Hash BUF history stays hidden).
+        if section != "Hash Character Mods Updater":
+            self._rb_populate_cards(
+                self._rb_buf_inner, self._rb_buf_canvas,
+                self._rb_buf_placeholder, section, "buf"
+            )
+        else:
+            self._rb_clear_cards(
+                self._rb_buf_inner, self._rb_buf_canvas, self._rb_buf_placeholder
+            )
+
+    def _rb_clear_cards(self, cards_inner, cards_canvas, placeholder):
+        """Remove every session card and show the empty-state placeholder."""
+        for w in cards_inner.winfo_children():
+            w.destroy()
+        placeholder.place(relx=0.5, rely=0.5, anchor="center")
+        cards_canvas.configure(scrollregion=cards_canvas.bbox("all") or (0, 0, 0, 0))
 
     def _rb_populate_cards(self, cards_inner, cards_canvas, placeholder, section, file_type):
         """Clear and rebuild session cards for one history list."""
-        for w in cards_inner.winfo_children():
-            w.destroy()
+        self._rb_clear_cards(cards_inner, cards_canvas, placeholder)
 
         if not self._rollback:
-            placeholder.place(relx=0.5, rely=0.5, anchor="center")
             return
 
         sessions = self._rollback.list_sessions(section, file_type)
 
         if not sessions:
-            placeholder.place(relx=0.5, rely=0.5, anchor="center")
             return
 
         placeholder.place_forget()
@@ -1355,6 +1475,18 @@ class ZZZModFixerGUI(tk.Tk):
         canvas.bind("<Enter>", _enter, add="+")
         canvas.bind("<Leave>", _leave, add="+")
 
+    def _rb_session_label(self, session):
+        """Datetime label, plus " #N" when begin_session() appended a suffix.
+
+        Two runs started in the same second would otherwise show identical cards.
+        """
+        session = session or {}
+        label   = session.get("datetime") or ""
+        tail    = str(session.get("session_id") or "").rsplit("_", 1)
+        if len(tail) == 2 and tail[1].isdigit():
+            return f"{label} (#{tail[1]})" if label else f"(#{tail[1]})"
+        return label
+
     def _rb_create_session_card(self, parent, session):
         """Build one session card widget and append it to parent."""
         _CARD_BG   = "#242428"
@@ -1382,7 +1514,7 @@ class ZZZModFixerGUI(tk.Tk):
         ).pack(fill="x")
 
         tk.Label(
-            text_frame, text=session["datetime"],
+            text_frame, text=self._rb_session_label(session),
             bg=_CARD_BG, fg=_MUTED_FG,
             font=("Segoe UI", 8), anchor="w",
         ).pack(fill="x")
@@ -1422,7 +1554,7 @@ class ZZZModFixerGUI(tk.Tk):
 
         file_count = session.get("file_count", 0)
         self._log(
-            f"Rolling Back sync: {session['datetime']} ({file_count} file(s))"
+            f"Rolling Back sync: {self._rb_session_label(session)} ({file_count} file(s))"
         )
 
         if not self._rollback:
@@ -1580,7 +1712,7 @@ class ZZZModFixerGUI(tk.Tk):
         if not self._rollback or not self._rb_session_dir:
             return
         session = self._rb_active_session or {}
-        dt = session.get("datetime", str(self._rb_session_dir.name))
+        dt = self._rb_session_label(session) or str(self._rb_session_dir.name)
         self._log(f"Rolling Back restore all: {dt}")
 
         ok, fail, msgs = self._rollback.restore_all(self._rb_session_dir)
@@ -1596,7 +1728,7 @@ class ZZZModFixerGUI(tk.Tk):
         if not self._rollback or not self._rb_session_dir:
             return
         session = self._rb_active_session or {}
-        dt = session.get("datetime", str(self._rb_session_dir.name))
+        dt = self._rb_session_label(session) or str(self._rb_session_dir.name)
         self._log(f"Rolling Back delete all: {dt}")
 
         ok, fail, msgs = self._rollback.delete_all(self._rb_session_dir)
@@ -1606,7 +1738,6 @@ class ZZZModFixerGUI(tk.Tk):
         self._rb_active_session = None
         self._rb_session_dir    = None
         self._rb_refresh_history()
-
 
     def _build_guides_content(self, left_parent, right_parent):
         """
@@ -2055,7 +2186,7 @@ class ZZZModFixerGUI(tk.Tk):
                 widget = item
                 widget.grid()
         section["right"].grid(row=0, column=0, sticky="nsew")
-        self.active_section_var.set(f"In {title}")
+        self.active_section_var.set(f"In {self._section_label(title)}")
 
         # --- Teardown Rolling Back–specific state when leaving it ---
         if prev_section == "Rolling Back" and hasattr(self, "_rb_topbar"):
@@ -2113,8 +2244,16 @@ class ZZZModFixerGUI(tk.Tk):
             section_cfg["frame_hash_updater_path"] = current_path
             section_cfg["ini_backup_folder"] = self.ini_backup_folder.get()
             section_cfg["ini_checkbox_status"] = bool(self.ini_checkbox_status.get())
-            section_cfg["buf_backup_folder"] = self.buf_backup_folder.get()
-            section_cfg["buf_checkbox_status"] = bool(self.buf_checkbox_status.get())
+            # No BUF keys here: the Hash panel has no BUF backup, and `_load_config` keeps
+            # the section to these keys, so older builds' BUF keys are pruned on load.
+        elif self._current_section == "Buffer Stride Updater":
+            section_cfg["frame_buffer_stride_updater_path"] = current_path
+            section_cfg["ini_backup_folder"] = self.buffer_ini_backup_folder.get()
+            section_cfg["ini_checkbox_status"] = bool(self.buffer_ini_checkbox_status.get())
+            section_cfg["buf_backup_folder"] = self.buffer_buf_backup_folder.get()
+            section_cfg["buf_checkbox_status"] = bool(self.buffer_buf_checkbox_status.get())
+            section_cfg["fix_stride"] = bool(self.buffer_fix_stride.get())
+            section_cfg["fix_buffer"] = bool(self.buffer_fix_buffer.get())
         elif self._current_section == "Jane Doe Remapper":
             section_cfg["frame_janedoe_remapper_path"] = current_path
             section_cfg["buf_backup_folder"] = self.jane_remapper_buf_backup_folder.get()
@@ -2129,8 +2268,13 @@ class ZZZModFixerGUI(tk.Tk):
         if section == "Hash Character Mods Updater":
             self.ini_backup_folder.set(section_cfg.get("ini_backup_folder", ""))
             self.ini_checkbox_status.set(bool(section_cfg.get("ini_checkbox_status", False)))
-            self.buf_backup_folder.set(section_cfg.get("buf_backup_folder", ""))
-            self.buf_checkbox_status.set(bool(section_cfg.get("buf_checkbox_status", False)))
+        elif section == "Buffer Stride Updater":
+            self.buffer_ini_backup_folder.set(section_cfg.get("ini_backup_folder", ""))
+            self.buffer_ini_checkbox_status.set(bool(section_cfg.get("ini_checkbox_status", False)))
+            self.buffer_buf_backup_folder.set(section_cfg.get("buf_backup_folder", ""))
+            self.buffer_buf_checkbox_status.set(bool(section_cfg.get("buf_checkbox_status", False)))
+            self.buffer_fix_stride.set(bool(section_cfg.get("fix_stride", True)))
+            self.buffer_fix_buffer.set(bool(section_cfg.get("fix_buffer", True)))
         elif section == "Jane Doe Remapper":
             self.jane_remapper_buf_backup_folder.set(section_cfg.get("buf_backup_folder", ""))
             self.jane_remapper_buf_checkbox_status.set(bool(section_cfg.get("buf_checkbox_status", False)))
@@ -2154,12 +2298,13 @@ class ZZZModFixerGUI(tk.Tk):
             ui_handler()
         self._on_setting_changed()
 
-    def _on_hash_ini_toggle(self):
-        section = self._section_frames.get("Hash Character Mods Updater")
-        entry = section.get("ini_entry") if isinstance(section, dict) else None
-        icons = section.get("ini_icons") if isinstance(section, dict) else None
+    def _apply_backup_toggle(self, section_key, kind, checkbox):
+        """Grey out a backup entry (and its icons) unless its checkbox is on."""
+        section = self._section_frames.get(section_key)
+        entry = section.get(kind + "_entry") if isinstance(section, dict) else None
+        icons = section.get(kind + "_icons") if isinstance(section, dict) else None
+        enabled = bool(checkbox.get())
         if entry:
-            enabled = bool(self.ini_checkbox_status.get())
             entry.configure(
                 state="readonly",
                 bg="#252526" if enabled else "#1e1e1e",
@@ -2167,25 +2312,6 @@ class ZZZModFixerGUI(tk.Tk):
                 fg="#f0f0f0" if enabled else "#aaaaaa",
             )
         if icons:
-            enabled = bool(self.ini_checkbox_status.get())
-            icons["frame"].configure(bg="#252526" if enabled else "#1e1e1e")
-            self._set_icon_state(icons["folder"], enabled)
-            self._set_icon_state(icons["refresh"], enabled)
-
-    def _on_hash_buf_toggle(self):
-        section = self._section_frames.get("Hash Character Mods Updater")
-        entry = section.get("buf_entry") if isinstance(section, dict) else None
-        icons = section.get("buf_icons") if isinstance(section, dict) else None
-        if entry:
-            enabled = bool(self.buf_checkbox_status.get())
-            entry.configure(
-                state="readonly",
-                bg="#252526" if enabled else "#1e1e1e",
-                readonlybackground="#252526" if enabled else "#1e1e1e",
-                fg="#f0f0f0" if enabled else "#aaaaaa",
-            )
-        if icons:
-            enabled = bool(self.buf_checkbox_status.get())
             icons["frame"].configure(bg="#252526" if enabled else "#1e1e1e")
             self._set_icon_state(icons["folder"], enabled)
             self._set_icon_state(icons["refresh"], enabled)
@@ -2338,62 +2464,39 @@ class ZZZModFixerGUI(tk.Tk):
         canvas._gradient_img = gradient
         canvas.create_image(0, 0, anchor="nw", image=gradient)
 
+    # Backup widgets by kind: (checkbox attribute, folder attribute, label).
+    # One table instead of an if-chain per method, so a new section costs one line here.
+    _BACKUP_KINDS = {
+        "ini":                 ("ini_checkbox_status", "ini_backup_folder", "INI"),
+        "jane_remapper_buf":   ("jane_remapper_buf_checkbox_status", "jane_remapper_buf_backup_folder", "BUF"),
+        "dialyn_remapper_buf": ("dialyn_remapper_buf_checkbox_status", "dialyn_remapper_buf_backup_folder", "BUF"),
+        "buffer_ini":          ("buffer_ini_checkbox_status", "buffer_ini_backup_folder", "INI"),
+        "buffer_buf":          ("buffer_buf_checkbox_status", "buffer_buf_backup_folder", "BUF"),
+    }
+
+    def _backup_vars(self, kind):
+        """`(checkbox Var, folder Var)` of a backup widget kind, or `(None, None)`."""
+        names = self._BACKUP_KINDS.get(kind)
+        if names is None:
+            return None, None
+        return getattr(self, names[0]), getattr(self, names[1])
+
     def _browse_backup_folder(self, kind):
-        if kind == "ini" and not self.ini_checkbox_status.get():
+        checkbox, folder = self._backup_vars(kind)
+        if checkbox is None or not checkbox.get():
             return
-        if kind == "buf" and not self.buf_checkbox_status.get():
-            return
-        if kind == "jane_remapper_buf" and not self.jane_remapper_buf_checkbox_status.get():
-            return
-        if kind == "dialyn_remapper_buf" and not self.dialyn_remapper_buf_checkbox_status.get():
-            return
-        if kind == "ini":
-            initialdir = self.ini_backup_folder.get()
-        elif kind == "buf":
-            initialdir = self.buf_backup_folder.get()
-        elif kind == "jane_remapper_buf":
-            initialdir = self.jane_remapper_buf_backup_folder.get()
-        elif kind == "dialyn_remapper_buf":
-            initialdir = self.dialyn_remapper_buf_backup_folder.get()
-        else:
-            initialdir = ""
-        selected = filedialog.askdirectory(initialdir=initialdir or ".")
+        selected = filedialog.askdirectory(initialdir=folder.get() or ".")
         if selected:
-            if kind == "ini":
-                self.ini_backup_folder.set(selected)
-                self._log(f"Selected INI backup folder: {selected}")
-            elif kind == "buf":
-                self.buf_backup_folder.set(selected)
-                self._log(f"Selected BUF backup folder: {selected}")
-            elif kind == "jane_remapper_buf":
-                self.jane_remapper_buf_backup_folder.set(selected)
-                self._log(f"Selected BUF backup folder: {selected}")
-            elif kind == "dialyn_remapper_buf":
-                self.dialyn_remapper_buf_backup_folder.set(selected)
-                self._log(f"Selected BUF backup folder: {selected}")
+            folder.set(selected)
+            self._log(f"Selected {self._BACKUP_KINDS[kind][2]} backup folder: {selected}")
             self._save_current_section_settings()
             self._save_config()
 
     def _refresh_backup_folder(self, kind):
-        if kind == "ini" and not self.ini_checkbox_status.get():
+        checkbox, folder = self._backup_vars(kind)
+        if checkbox is None or not checkbox.get():
             return
-        if kind == "buf" and not self.buf_checkbox_status.get():
-            return
-        if kind == "jane_remapper_buf" and not self.jane_remapper_buf_checkbox_status.get():
-            return
-        if kind == "dialyn_remapper_buf" and not self.dialyn_remapper_buf_checkbox_status.get():
-            return
-        if kind == "ini":
-            current = self.ini_backup_folder.get()
-        elif kind == "buf":
-            current = self.buf_backup_folder.get()
-        elif kind == "jane_remapper_buf":
-            current = self.jane_remapper_buf_backup_folder.get()
-        elif kind == "dialyn_remapper_buf":
-            current = self.dialyn_remapper_buf_backup_folder.get()
-        else:
-            current = ""
-        if not current:
+        if not folder.get():
             self._log(f"Refresh {kind.upper()} backup folder: (empty)")
             return
         self._log(f"Refreshing {kind} backup folder scan...")
@@ -2401,16 +2504,10 @@ class ZZZModFixerGUI(tk.Tk):
 
     def _refresh_backup_worker(self, kind):
         try:
-            if kind == "ini":
-                folder = Path(self.ini_backup_folder.get())
-            elif kind == "buf":
-                folder = Path(self.buf_backup_folder.get())
-            elif kind == "jane_remapper_buf":
-                folder = Path(self.jane_remapper_buf_backup_folder.get())
-            elif kind == "dialyn_remapper_buf":
-                folder = Path(self.dialyn_remapper_buf_backup_folder.get())
-            else:
+            _checkbox, folder_var = self._backup_vars(kind)
+            if folder_var is None:
                 return
+            folder = Path(folder_var.get())
             if not folder.exists():
                 self._log(f"Refresh {kind} backup folder: Folder not found.")
                 return
@@ -2423,7 +2520,7 @@ class ZZZModFixerGUI(tk.Tk):
     def _on_sidebar_click(self, title):
         if getattr(self, "_is_busy", False):
             return
-        self._log(f"Sidebar clicked: {title}")
+        self._log(f"Sidebar clicked: {self._section_label(title)}")
         self._show_section(title)
 
     def _on_path_focus_in(self, event):
@@ -2440,33 +2537,24 @@ class ZZZModFixerGUI(tk.Tk):
             return
 
         target_path_entry = getattr(self, "_path_entry", None)
-        ini_entry = self._section_frames.get("Hash Character Mods Updater", {}).get("ini_entry") if isinstance(self._section_frames.get("Hash Character Mods Updater"), dict) else None
-        buf_entry = self._section_frames.get("Hash Character Mods Updater", {}).get("buf_entry") if isinstance(self._section_frames.get("Hash Character Mods Updater"), dict) else None
-        jane_remapper_buf_entry = self._section_frames.get("Jane Doe Remapper", {}).get("buf_entry") if isinstance(self._section_frames.get("Jane Doe Remapper"), dict) else None
-        dialyn_remapper_buf_entry = self._section_frames.get("Dialyn Remapper", {}).get("buf_entry") if isinstance(self._section_frames.get("Dialyn Remapper"), dict) else None
         log_text = getattr(self, "log_text", None)
         cli_output = self._section_frames.get(self._current_section, {}).get("hash_cli_output") if isinstance(self._section_frames.get(self._current_section), dict) else None
+
+        # Every path entry that exists: Hash has INI only, Buffer/Stride INI + BUF,
+        # the two remappers BUF only.
+        entry_widgets = [frames.get(kind + "_entry")
+                         for frames in self._section_frames.values() if isinstance(frames, dict)
+                         for kind in ("ini", "buf") if frames.get(kind + "_entry") is not None]
 
         focused = self.focus_get()
 
         if target_path_entry and focused == target_path_entry and widget_under_cursor not in (target_path_entry, None):
             self.focus_set()
 
-        if ini_entry and focused == ini_entry and widget_under_cursor not in (ini_entry, None):
-            ini_entry.selection_clear()
-            self.focus_set()
-
-        if buf_entry and focused == buf_entry and widget_under_cursor not in (buf_entry, None):
-            buf_entry.selection_clear()
-            self.focus_set()
-
-        if jane_remapper_buf_entry and focused == jane_remapper_buf_entry and widget_under_cursor not in (jane_remapper_buf_entry, None):
-            jane_remapper_buf_entry.selection_clear()
-            self.focus_set()
-
-        if dialyn_remapper_buf_entry and focused == dialyn_remapper_buf_entry and widget_under_cursor not in (dialyn_remapper_buf_entry, None):
-            dialyn_remapper_buf_entry.selection_clear()
-            self.focus_set()
+        for entry in entry_widgets:
+            if focused == entry and widget_under_cursor not in (entry, None):
+                entry.selection_clear()
+                self.focus_set()
 
         for text_widget in (log_text, cli_output):
             if text_widget is None:
@@ -2535,9 +2623,22 @@ class ZZZModFixerGUI(tk.Tk):
             self._log(f"Refresh failed: {exc}")
 
     def _run_update_hashes(self):
+        # Hash work only: buffer/stride changes belong to the Buffer/Stride panel.
+        self._run_fixer_flow("hash", "Hash Character Mods Updater", "Update Hashes",
+                             "Update hashes started...")
+
+    def _run_buffer_stride(self):
+        parts = [name for name, var in (("stride", self.buffer_fix_stride),
+                                        ("buffers", self.buffer_fix_buffer)) if var.get()]
+        self._run_fixer_flow("buffer", "Buffer Stride Updater", "Update Now",
+                             "Buffer/stride update started...", buffer_parts=parts)
+
+    def _run_fixer_flow(self, mode, section, label, message, buffer_parts=None):
+        """One worker, three modes - only the mode and the selected buffer fixes differ."""
         self._set_busy(True)
-        self._log("Update hashes started...")
-        threading.Thread(target=self._update_hashes_worker, daemon=True).start()
+        self._log(message)
+        threading.Thread(target=self._fixer_worker,
+                         args=(mode, section, label, buffer_parts), daemon=True).start()
 
     def _run_jane_remapper(self):
         self._set_busy(True)
@@ -2786,7 +2887,19 @@ class ZZZModFixerGUI(tk.Tk):
             self.after(0, lambda: self._log(f"Dialyn Remap failed: {exc}"))
             self.after(0, lambda: self._log(traceback.format_exc()))
 
-    def _update_hashes_worker(self):
+    def _backup_vars_for(self, section):
+        """`(ini_checkbox, ini_folder, buf_checkbox, buf_folder)` Vars of one section.
+
+        The Hash panel has no BUF backup, so its last two entries are `None`; every caller
+        treats `None` as "no BUF backup" instead of reading a checkbox that is not there.
+        """
+        if section == "Buffer Stride Updater":
+            return (self.buffer_ini_checkbox_status, self.buffer_ini_backup_folder,
+                    self.buffer_buf_checkbox_status, self.buffer_buf_backup_folder)
+        return self.ini_checkbox_status, self.ini_backup_folder, None, None
+
+    def _fixer_worker(self, mode="all", section="Hash Character Mods Updater",
+                      label="Update Hashes", buffer_parts=None):
         original_stdout = sys.stdout   # captured early so except can always restore it
         try:
             self.after(0, lambda: self._clear_cli_output())
@@ -2804,10 +2917,25 @@ class ZZZModFixerGUI(tk.Tk):
                 self.after(0, lambda: self._set_busy(False))
                 return
 
+            # `None` means both fixes (callers that predate the selection); an empty selection
+            # from the panel must stop here instead of running a buffer flow with no work.
+            if mode == "buffer" and buffer_parts is not None and not buffer_parts:
+                self._log("Select Fix Stride, Fix Buffers, or both.")
+                self.after(0, lambda: self._set_busy(False))
+                return
+
+            # The section's OWN checkboxes: a buffer run must not be blocked by - or silently
+            # skip its backup because of - the hash panel's settings.
+            ini_flag, ini_folder, buf_flag, buf_folder = self._backup_vars_for(section)
+            ini_dir = ini_folder.get()
+            buf_dir = buf_folder.get() if buf_folder is not None else ""
+            ini_enabled = bool(ini_flag.get()) and bool(ini_dir)
+            buf_enabled = buf_flag is not None and bool(buf_flag.get()) and bool(buf_dir)
+
             errors = []
-            if self.ini_checkbox_status.get() and not self.ini_backup_folder.get():
+            if ini_flag.get() and not ini_dir:
                 errors.append("Please Select the Path for INI Backup Folder.")
-            if self.buf_checkbox_status.get() and not self.buf_backup_folder.get():
+            if buf_flag is not None and buf_flag.get() and not buf_dir:
                 errors.append("Please Select the Path for BUF Backup Folder.")
 
             if errors:
@@ -2817,7 +2945,7 @@ class ZZZModFixerGUI(tk.Tk):
                 return
 
             original_stdout = sys.stdout
-            sys.stdout = _GuiStdout(self, section_name="Hash Character Mods Updater")
+            sys.stdout = _GuiStdout(self, section_name=section)
 
             # ── Use preloaded module cache when available ──────────────────
             with self._fixer_mod_lock:
@@ -2845,9 +2973,8 @@ class ZZZModFixerGUI(tk.Tk):
                         self._fixer_module = module   # store for future clicks
             # ──────────────────────────────────────────────────────────────
 
-            gui    = self
             rb_mod = self._rollback
-            rb_ctx = rb_mod.begin_session("Hash Character Mods Updater") if rb_mod else None
+            rb_ctx = rb_mod.begin_session(section) if rb_mod else None
 
             original_save = module.Ini.save
 
@@ -2858,11 +2985,11 @@ class ZZZModFixerGUI(tk.Tk):
                         rb_mod.backup_ini_file(Path(self.filepath), rb_ctx)
 
                     basename = os.path.basename(self.filepath).split('.ini')[0]
-                    do_ini_backup = gui.ini_checkbox_status.get() and gui.ini_backup_folder.get()
-                    do_buf_backup = gui.buf_checkbox_status.get() and gui.buf_backup_folder.get()
+                    do_ini_backup = ini_enabled
+                    do_buf_backup = buf_enabled
 
                     if do_ini_backup:
-                        backup_dir = Path(gui.ini_backup_folder.get()) / '(.ini) Caches'
+                        backup_dir = Path(ini_dir) / '(.ini) Caches'
                         try:
                             os.makedirs(str(backup_dir), exist_ok=True)
                         except Exception as e:
@@ -2899,7 +3026,7 @@ class ZZZModFixerGUI(tk.Tk):
                     if len(self.modified_buffers) > 0:
                         print('Writing updated buffers')
                         if do_buf_backup:
-                            buf_backup_dir = Path(gui.buf_backup_folder.get()) / '(.buf) Backup'
+                            buf_backup_dir = Path(buf_dir) / '(.buf) Backup'
                             try:
                                 os.makedirs(str(buf_backup_dir), exist_ok=True)
                             except Exception as e:
@@ -2959,7 +3086,7 @@ class ZZZModFixerGUI(tk.Tk):
                 if first_ini is None:
                     print("No .ini files found in current directory and subdirectories.")
                 else:
-                    module.process_folder(str(folder))
+                    module.process_folder(str(folder), mode=mode, buffer_parts=buffer_parts)
             finally:
                 sys.stdout = original_stdout
                 # ── Finalize rollback session ──
@@ -2967,12 +3094,12 @@ class ZZZModFixerGUI(tk.Tk):
                     rb_mod.finalize_session(rb_ctx)
 
             self.after(0, lambda: self._set_busy(False))
-            self.after(0, lambda: self._log("Update Hashes finished."))
+            self.after(0, lambda: self._log(f"{label} finished."))
         except Exception as exc:
             import traceback
             sys.stdout = original_stdout
             self.after(0, lambda: self._set_busy(False))
-            self.after(0, lambda: self._log(f"Update Hashes failed: {exc}"))
+            self.after(0, lambda: self._log(f"{label} failed: {exc}"))
             self.after(0, lambda: self._log(traceback.format_exc()))
 
 
@@ -2993,7 +3120,7 @@ class ZZZModFixerGUI(tk.Tk):
                 if self._fixer_module is None:   # don't overwrite if already set
                     self._fixer_module = module
         except Exception:
-            pass   # silent fail — worker in _update_hashes_worker will load it freshly
+            pass   # silent fail — _fixer_worker will load it freshly
 
     def _set_busy(self, busy: bool):
         self._is_busy = busy
